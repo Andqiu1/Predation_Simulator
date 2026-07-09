@@ -1,0 +1,13 @@
+# Node tooling (only the dev scripts need it, installed ad hoc)
+node_modules/
+package.json
+package-lock.json
+
+# Throwaway verification artifacts
+_s_*.png
+_shot*.png
+*.log
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db
