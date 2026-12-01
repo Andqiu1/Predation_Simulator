@@ -43,7 +43,7 @@
     { name: 'Realism', rules: [
       toggle('sexes', 'Two sexes', 'Breeding takes one male and one female'),
       toggle('bothBrains', 'Young inherit both parents\' brains', 'Each neuron comes from one parent or the other. Off: a copy of one parent'),
-      toggle('bodyCondition', 'Starvation and obesity', 'Thin and overfed animals slow down. Gorging can kill'),
+      toggle('bodyCondition', 'Starvation and obesity', 'Thin and overfed animals slow down and change size'),
       toggle('thirst', 'Thirst', 'Animals must find marsh water and drink. Every map gets some'),
       toggle('ageing', 'Old age', 'Animals die when their time is up'),
       toggle('pregnancy', 'Pregnancy', 'Females carry their young, and are slower while they do'),

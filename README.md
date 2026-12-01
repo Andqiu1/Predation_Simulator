@@ -82,6 +82,7 @@ and near water. A seed always makes the same land.
 | `js/store.js` | worlds saved in this browser |
 | `js/savefile.js` | save files: packing, and checking files from strangers |
 | `js/config.js` | address of the cloud project, blank for none |
+| `mechanics.html`, `js/mechanics.js` | reference page; its numbers are read from the constants |
 | `js/cloud.js` | accounts, cloud files and share links |
 | `js/sync.js` | keeping this browser and the account in step |
 | `cloud/` | database and access rules, setup guide, live security check |

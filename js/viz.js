@@ -26,6 +26,11 @@
       earth: rgb('map-earth'), reed: rgb('map-reed'), shade: rgb('map-shade'),
       predator: rgb('map-predator'), predatorDark: rgb('map-predator-dark'), predatorPale: rgb('map-predator-pale'),
       prey: rgb('map-prey'), preyDark: rgb('map-prey-dark'), preyPale: rgb('map-prey-pale'),
+      // Coats: females light, males dark with a stripe, so the sexes differ in
+      // lightness as well as hue.
+      coats: {
+        predatorf: ['vixen', 'predator'], predatorm: ['dogfox', 'predator'], preyf: ['doe', 'prey'], preym: ['buck', 'prey'],
+      },
       outline: rgb('map-outline'), leaf: rgb('map-leaf'), leafLight: rgb('map-leaf-light'), berry: rgb('map-berry'),
       track: v('map-track'), night: v('map-night'), winter: v('map-winter'), ink: v('map-outline'), splash: v('map-water-1'), blood: v('map-berry'),
       cPred: v('chart-predator'), cPrey: v('chart-prey'), cPlant: v('chart-plant'),
@@ -33,6 +38,10 @@
       excite: v('brain-excite'), inhibit: v('brain-inhibit'), rest: v('brain-rest'), link: v('brain-edge'),
       font: v('font'),
     };
+    for (const k of Object.keys(T.coats)) {
+      const [name, as] = T.coats[k];
+      T.coats[k] = { [as]: rgb('map-' + name), [as + 'Dark']: rgb('map-' + name + '-dark'), [as + 'Pale']: rgb('map-' + name + '-pale') };
+    }
     T.chan = [T.cPred, T.cPrey, T.cPlant, v('brain-terrain')];
     return T;
   }
@@ -147,17 +156,26 @@
     ];
   }
 
-  function sprite(type, dir, frame, look, male) {
-    const key = type + dir + '/' + frame + '/' + look + (male ? 'm' : '');
+  // sex: 'f', 'm', or '' for worlds without sexes.
+  function sprite(type, dir, frame, look, sex) {
+    const key = type + dir + '/' + frame + '/' + look + (sex || '');
     if (sprites[key]) return sprites[key];
     const t = theme(), n = 29, m = 14;
     const cv = blank(n, n), c = cv.getContext('2d');
     const im = c.createImageData(n, n);
     const ang = (dir / DIRS) * TWO_PI, co = Math.cos(ang), si = Math.sin(ang);
     const size = look === 'thin' ? 0.82 : look === 'fat' ? 1.2 : 1;
-    const list = parts(type, Math.sin((frame / FRAMES) * TWO_PI), t);
-    // Males have a dark saddle.
-    if (male) list.push(type === 'predator' ? [0, 0, 3.6, 1.1, t.predatorDark] : [-1, 0, 2.5, 1.2, t.preyDark]);
+    const coat = sex ? Object.assign({}, t, t.coats[type + sex]) : t;
+    const list = parts(type, Math.sin((frame / FRAMES) * TWO_PI), coat);
+    // Males: a broad dark stripe, and a dark head (foxes) or long dark ears (hares).
+    if (sex === 'm') {
+      if (type === 'predator') list.push([-0.5, 0, 4.4, 1.15, coat.predatorDark], [4.1, 0, 1, 1.7, coat.predatorDark]);
+      else list.push([-1.2, 0, 2.8, 1, coat.preyDark], [1.2, 1.15, 2.3, 0.75, coat.preyDark], [1.2, -1.15, 2.3, 0.75, coat.preyDark]);
+    } else if (sex === 'f') {
+      // Females: a pale back with no stripe.
+      if (type === 'predator') list.push([-1, 0, 3.2, 0.8, coat.predatorPale]);
+      else list.push([-1.4, 0, 1.9, 0.9, coat.preyPale]);
+    }
     const cell = new Array(n * n).fill(null);
     for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
       const x = ((i - m) * co + (j - m) * si), y = ((j - m) * co - (i - m) * si);
@@ -211,7 +229,7 @@
   function drawAgent(c, a, sexes) {
     const look = a.energy < CONFIG.hungerSlowEnergy ? 'thin' : a.energy > 2 || a.unborn ? 'fat' : '';
     const frame = a.speed < 0.2 ? 0 : ((a.gait / TWO_PI) * FRAMES) & (FRAMES - 1);
-    stamp(c, sprite(a.type, dirOf(a.heading), frame, look, sexes && a.sex === 'm'), a.x, a.y);
+    stamp(c, sprite(a.type, dirOf(a.heading), frame, look, sexes ? a.sex : ''), a.x, a.y);
   }
 
   // ---- the live world ------------------------------------------------------
@@ -324,7 +342,7 @@
     c.imageSmoothingEnabled = false;
     c.drawImage(cv, 0, 0, CONFIG.width, CONFIG.height);
     for (const f of land.food || []) if (f.active !== false) stamp(c, plantSprite((f.x | 0) & 1 ? 2 : 3), f.x, f.y);
-    for (const a of agents) stamp(c, sprite(a.type, dirOf(a.heading || 0), 0, ''), a.x, a.y);
+    for (const a of agents) stamp(c, sprite(a.type, dirOf(a.heading || 0), 0, '', !land.cfg || land.cfg.sexes ? a.sex : ''), a.x, a.y);
     c.restore();
   }
 
@@ -499,5 +517,12 @@
     ], 'game', 'The chart starts after two rounds.');
   }
 
-  global.Viz = { drawWorld, drawStill, drawNet, drawChart, drawTraining };
+  // One animal, enlarged, for the key.
+  function drawPortrait(canvas, type, sex) {
+    const cv = sprite(type, 0, 0, '', sex);
+    canvas.width = canvas.height = cv.width;
+    canvas.getContext('2d').drawImage(cv, 0, 0);
+  }
+
+  global.Viz = { drawWorld, drawPortrait, drawStill, drawNet, drawChart, drawTraining };
 })(window);

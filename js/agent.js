@@ -206,6 +206,33 @@
     sprintCost: 0.011,
     restGain: 0.006,
 
+    // Smaller constants, kept here so mechanics.html can quote them.
+    baseRadiusPred: 7, baseRadiusPrey: 5,
+    idleSpeed: 0.25,        // share of top speed at zero throttle
+    idleCostPrey: 0.5,      // prey burn this share of moveCostPrey standing still
+    killReach: 2,           // gap between bodies that still counts as a catch
+    plantRadius: 3,
+    closingGain: 20,        // scales the "closing" senses
+    waterSmell: 400,        // how far off water can be sensed as nearer or further
+    waterSmellMin: 0.05,
+    drinkBelow: 0.97,       // animals with more water than this don't drink
+    drinkReward: 0.5,
+    tiredBelow: 0.05, tiredSlow: 0.6, sprintAbove: 0.7, sprintRange: 0.3,
+    carrySlow: 0.85,
+    nightStart: 0.6, nightPred: 0.3, nightPrey: 0.5,
+    seasonSwing: 0.75,
+    spanMin: 0.8, spanRange: 0.4,
+    parentShare: 0.4,       // share of energy each parent gives its young
+    newbornWater: 0.5,
+    witherChance: 0.01,
+    wandererEnergy: 1.3,
+
+    // Spotlight score: picks the "best" animal to follow, and which living
+    // animals' brains are passed on first. It doesn't decide who breeds.
+    fitCatch: 1, fitMeal: 0.6, fitYoung: 2, fitStepPred: 0.002, fitStepPrey: 0.01,
+    // Hall of fame score.
+    hallCatch: 1, hallMeal: 0.35, hallYoung: 1.5, hallAge: 800, hallMin: 1,
+
     // Hall of fame: the most successful animals a world has seen. Wanderers are
     // bred from it, so a crash doesn't throw away what evolution found.
     hallSize: 24,
@@ -262,7 +289,7 @@
       this.sex = NN.random() < 0.5 ? 'f' : 'm';
       this.water = 1;       // 1 = fully watered, 0 = parched
       this.stamina = 1;
-      this.span = 0.8 + NN.random() * 0.4; // this one's share of the usual lifespan
+      this.span = CONFIG.spanMin + NN.random() * CONFIG.spanRange; // this one's share of the usual lifespan
       this.unborn = null;   // { steps, genome, hue, generation, energy } while pregnant
       this.prevEnergy = this.energy; // energy when it last decided (for the learning reward)
       this.threat = 0;        // last-sensed "predator is near" signal
@@ -270,7 +297,7 @@
       this.ate = false;       // ate since it last decided
       this.sated = false;     // was full when it last decided
 
-      this.baseRadius = type === 'predator' ? 7 : 5;
+      this.baseRadius = type === 'predator' ? CONFIG.baseRadiusPred : CONFIG.baseRadiusPrey;
       this.radius = this.baseRadius; // recomputed each step from body condition
       this.embody(cfg || CONFIG);
       this.hue = NN.random() * 360; // lineage colour, inherited by offspring

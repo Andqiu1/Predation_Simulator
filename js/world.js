@@ -390,7 +390,7 @@
       const isPred = agent.type === 'predator';
       // Night shortens sight, less so for hunters.
       const dark = this.darkness();
-      const range = (isPred ? cfg.predVisionRange : cfg.visionRange) * (1 - dark * (isPred ? 0.3 : 0.5));
+      const range = (isPred ? cfg.predVisionRange : cfg.visionRange) * (1 - dark * (isPred ? cfg.nightPred : cfg.nightPrey));
       const fov = isPred ? cfg.predFov : cfg.preyFov;
       const sectors = cfg.visionSectors, chans = cfg.visionChannels;
       const sectorW = fov / sectors, half = fov / 2;
@@ -475,7 +475,7 @@
       }
       const closing = (now, before) => {
         if (now === 0 || before === 0) return 0;
-        const v = (now - before) * 20;
+        const v = (now - before) * cfg.closingGain;
         return v > 1 ? 1 : v < -1 ? -1 : v;
       };
 
@@ -509,7 +509,7 @@
         }
         if (spot) {
           wa = Math.atan2(spot.y - ay, spot.x - ax) - heading;
-          wn = best < 0 ? 1 : Math.max(0.05, 1 - best / 400);
+          wn = best < 0 ? 1 : Math.max(cfg.waterSmellMin, 1 - best / cfg.waterSmell);
         }
       }
       input[n + 13] = cfg.thirst ? 1 - agent.water : 0;
@@ -535,12 +535,13 @@
     darkness() {
       if (!this.cfg.dayNight) return 0;
       const t = (this.steps / this.cfg.dayLength) % 1; // day for the first 60%
-      return t < 0.6 ? 0 : Math.sin(((t - 0.6) / 0.4) * Math.PI);
+      const dusk = this.cfg.nightStart;
+      return t < dusk ? 0 : Math.sin(((t - dusk) / (1 - dusk)) * Math.PI);
     }
     // Plant growth multiplier: 1 in spring and autumn, highest in summer.
     season() {
       if (!this.cfg.seasons) return 1;
-      return 1 + 0.75 * Math.sin((this.steps / this.cfg.yearLength) * TWO_PI);
+      return 1 + this.cfg.seasonSwing * Math.sin((this.steps / this.cfg.yearLength) * TWO_PI);
     }
 
     _canBreed(a) {
@@ -612,24 +613,24 @@
 
         const inHaz = this._inHazard(a.x, a.y);
         let mult = cfg.bodyCondition ? bodySpeedMult(a.energy, cfg) : 1; // hunger / over-full slows you
-        if (a.unborn) mult *= 0.85;                     // carrying young slows you
+        if (a.unborn) mult *= cfg.carrySlow;                     // carrying young slows you
         if (cfg.stamina) {
-          if (a.stamina <= 0.05) mult *= 0.6;           // worn out
-          a.stamina += throttle > 0.7 ? -cfg.sprintCost * (throttle - 0.7) / 0.3 : cfg.restGain;
+          if (a.stamina <= cfg.tiredBelow) mult *= cfg.tiredSlow;           // worn out
+          a.stamina += throttle > cfg.sprintAbove ? -cfg.sprintCost * (throttle - cfg.sprintAbove) / cfg.sprintRange : cfg.restGain;
           a.stamina = a.stamina < 0 ? 0 : a.stamina > 1 ? 1 : a.stamina;
         }
         if (cfg.thirst) {
           a.water = Math.max(0, a.water - 1 / cfg.thirstTime);
-          if (a.water < 0.97 && this._atWater(a.x, a.y)) {
+          if (a.water < cfg.drinkBelow && this._atWater(a.x, a.y)) {
             const sip = Math.min(1 - a.water, cfg.drinkRate);
             a.water += sip;
-            a.drank = (a.drank || 0) + sip * 0.5;
+            a.drank = (a.drank || 0) + sip * cfg.drinkReward;
           }
           if (a.water <= 0) a.energy -= cfg.parchedDrain; // parched
         }
         if (a.digest > 0) { mult *= cfg.digestSlow; a.digest--; } // a fresh meal slows you
         if (inHaz) mult *= cfg.hazardSlow;              // bogs slow you
-        a.speed = (0.25 + 0.75 * throttle) * a.maxSpeed * mult;
+        a.speed = (cfg.idleSpeed + (1 - cfg.idleSpeed) * throttle) * a.maxSpeed * mult;
         a.gait += 0.15 + (a.speed / a.maxSpeed) * 0.55; // drives the walk animation
 
         // Move, then bounce off the arena walls and off any rock. Nothing wraps
@@ -666,16 +667,16 @@
         if (a.handling > 0) a.handling--;
         if (a.type === 'prey') {
           this.window.preySteps++;
-          a.energy -= cfg.moveCostPrey * (0.5 + a.speed / a.maxSpeed);
-          a.fitness += 0.01; // longevity score (spotlight only — survival itself is the selection)
+          a.energy -= cfg.moveCostPrey * (cfg.idleCostPrey + a.speed / a.maxSpeed);
+          a.fitness += cfg.fitStepPrey; // longevity (spotlight only: survival itself is the selection)
         } else {
           this.window.predSteps++;
           a.energy -= cfg.baseCostPred + cfg.moveCostPred * (a.speed / a.maxSpeed);
-          a.fitness += 0.002;
+          a.fitness += cfg.fitStepPred;
         }
         if (inHaz) {
           // Drinkers who wade in don't pay for it.
-          if (!cfg.thirst || a.water > 0.97) a.energy -= cfg.hazardDrain; // bogs bleed energy
+          if (!cfg.thirst || a.water > cfg.drinkBelow) a.energy -= cfg.hazardDrain; // bogs bleed energy
           if (!this.hidden && a.speed > 0.6 && Math.random() < 0.06) this._addFx(a.x, a.y, 'splash');
         }
 
@@ -737,7 +738,7 @@
         const a = new Agent(type, s.x, s.y, brain, this.cfg);
         a.hue = ((hue + NN.randn() * 5) % 360 + 360) % 360;
         a.generation = Math.max(p.generation, q.generation) + 1;
-        a.energy = a.prevEnergy = 1.3; // arrives with a little reserve from its travels
+        a.energy = a.prevEnergy = cfg.wandererEnergy; // arrives with a little reserve from its travels
         this.agents.push(a);
       };
 
@@ -747,10 +748,11 @@
 
     // Offer a dead animal a place in its species' hall of fame.
     _enshrine(a) {
+      const c = this.cfg;
       const score = a.type === 'predator'
-        ? a.kills + 1.5 * a.offspring
-        : 0.35 * a.foodEaten + 1.5 * a.offspring + a.age / 800;
-      if (score < 1) return;
+        ? c.hallCatch * a.kills + c.hallYoung * a.offspring
+        : c.hallMeal * a.foodEaten + c.hallYoung * a.offspring + a.age / c.hallAge;
+      if (score < c.hallMin) return;
       const hall = this.hall[a.type], size = this.cfg.hallSize;
       let slot = hall.length;
       if (hall.length >= size) {
@@ -792,7 +794,7 @@
           if (q.type !== 'prey' || !q.alive) return;
           if (p.energy >= p.satiated || p.handling > 0) return;
           const dx = q.x - p.x, dy = q.y - p.y;
-          const r = p.radius + q.radius + 2;
+          const r = p.radius + q.radius + cfg.killReach;
           if (dx * dx + dy * dy < r * r) {
             if (this._inRock(q.x, q.y, cfg.coverPad)) return; // safe against cover
             q.alive = false;
@@ -800,7 +802,7 @@
             p.kills++;
             p.ate = true;
             this.window.kills++;
-            p.fitness += 1.0;
+            p.fitness += cfg.fitCatch;
             p.energy += cfg.preyEnergyOnKill; // no cap — over-eating is possible
             p.handling = cfg.handlingSteps;   // must eat this one before the next
             p.digest = cfg.digestSteps;       // a fresh meal slows you down
@@ -824,7 +826,7 @@
             q.foodEaten++;
             q.ate = true;
             this.window.forage++;
-            q.fitness += 0.6;
+            q.fitness += cfg.fitMeal;
             q.energy += cfg.foodEnergy; // no cap — over-eating is possible
             q.digest = cfg.digestSteps;
             this.totalForage++;
@@ -917,8 +919,8 @@
 
         // Both parents pool a slice of energy; the child gets the taxed sum,
         // clamped to a healthy belly — nobody is born gorged into paralysis.
-        const giveA = a.energy * 0.4;
-        const giveB = mate.energy * 0.4;
+        const giveA = a.energy * cfg.parentShare;
+        const giveB = mate.energy * cfg.parentShare;
         a.energy -= giveA;
         mate.energy -= giveB;
         // Breeding is not a loss to learn from: forgive the energy handed over.
@@ -937,7 +939,7 @@
 
         a.cooldown = mate.cooldown = isPrey ? cfg.reproCooldown : cfg.predReproCooldown;
         a.offspring++; mate.offspring++;
-        a.fitness += 2; mate.fitness += 2;
+        a.fitness += cfg.fitYoung; mate.fitness += cfg.fitYoung;
         paired.add(a); paired.add(mate);
       }
 
@@ -963,7 +965,7 @@
       child.energy = child.prevEnergy = young.energy;
       child.hue = young.hue;
       child.generation = young.generation;
-      child.water = Math.max(0.5, mother.water);
+      child.water = Math.max(this.cfg.newbornWater, mother.water);
       this.births++;
       return child;
     }
@@ -983,7 +985,7 @@
         if (!food.active) { empty++; continue; }
         food.age++;
         food.life = (food.life || 0) + 1;
-        if (food.life > cfg.foodLifespan && NN.random() < 0.01) { food.active = false; continue; } // withers
+        if (food.life > cfg.foodLifespan && NN.random() < cfg.witherChance) { food.active = false; continue; } // withers
         if (food.age >= cfg.foodMatureAge && NN.random() < cfg.foodSpreadChance * season) {
           if (this._seedNear(food.x, food.y)) food.age = 0; // rest after seeding
         }

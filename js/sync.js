@@ -55,7 +55,7 @@
       map: {
         landSeed: n(m.landSeed), rocks: pts(m.rocks).map(circle), hazards: pts(m.hazards).map(circle),
         food: pts(m.food).map((p) => ({ x: n(p.x), y: n(p.y) })),
-        agents: pts(m.agents).map((p) => ({ x: n(p.x), y: n(p.y), heading: n(p.heading), type: p.type === 'predator' ? 'predator' : 'prey' })),
+        agents: pts(m.agents).map((p) => ({ x: n(p.x), y: n(p.y), heading: n(p.heading), type: p.type === 'predator' ? 'predator' : 'prey', sex: p.sex === 'f' || p.sex === 'm' ? p.sex : '' })),
       },
       rev: 0, file: null, pending: false, newer: { rev: r.rev, file: r.file },
     };

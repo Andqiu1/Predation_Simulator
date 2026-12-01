@@ -5,14 +5,15 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <link rel="icon" href="data:," />
 <title>Predators and Prey</title>
-<link rel="stylesheet" href="css/tokens.css?v=2" />
-<link rel="stylesheet" href="css/app.css?v=2" />
+<link rel="stylesheet" href="css/tokens.css?v=4" />
+<link rel="stylesheet" href="css/app.css?v=4" />
 </head>
 <body>
 
 <main class="screen" id="worldsView" hidden>
   <div>
     <div class="title"><h1 class="grow">Predators and Prey</h1>
+      <a class="button" href="mechanics.html" target="_blank">Mechanics</a>
       <div class="row" id="account" hidden><span id="accountName"></span><button id="signInBtn">Sign in</button><button id="signOutBtn">Sign out</button></div></div>
     <div class="notice" id="notice" role="alert" hidden></div>
   </div>
@@ -112,14 +113,22 @@
         <div class="rules" id="liveRules"></div>
       </div>
       <div class="scroll" role="tabpanel" id="panel-help" aria-labelledby="tab-help" hidden>
+        <div class="block"><a href="mechanics.html" target="_blank">Full mechanics reference, with formulas and values</a></div>
+        <div class="block"><h2>Telling the sexes apart</h2>
+          <div class="sexkey">
+            <div><canvas id="key-pm"></canvas>Male fox: deep red, dark stripe and head</div>
+            <div><canvas id="key-pf"></canvas>Female fox: golden, pale back</div>
+            <div><canvas id="key-hm"></canvas>Male hare: slate blue, dark stripe and ears</div>
+            <div><canvas id="key-hf"></canvas>Female hare: cream, pale back</div>
+          </div></div>
         <ul class="block notes">
           <li>Every animal runs its own neural network. Nothing is scripted. Click one on the map to follow it.</li>
           <li><b>Foxes</b> see far ahead and run fast. After a catch they must eat before hunting again.</li>
           <li><b>Hares</b> see almost all around and turn tightly. A hare tucked in the dark fringe against a rock can't be caught.</li>
           <li>Rock blocks sight. Marsh halves speed and drains energy.</li>
           <li>Plants grow best on low, damp ground and beside marsh. Ones with berries are ripe and will spread.</li>
-          <li>Two well-fed adults of opposite sex that meet have a young one. Each of its neurons comes from one parent or the other, slightly mutated. Males have a dark saddle.</li>
-          <li>Animals get thirsty and drink at the edge of marsh. Starving and obese ones are slow, and gorging kills.</li>
+          <li>Two well-fed adults of opposite sex that meet have a young one. Each of its neurons comes from one parent or the other, slightly mutated.</li>
+          <li>Animals get thirsty and drink at the edge of marsh. Starving and obese ones are slow.</li>
           <li>Most of this can be switched off under Realism in the Rules tab.</li>
           <li>Wanderers descend from the most successful animals this world has had.</li>
           <li>There is no population limit. Food, crowding and hunting set the numbers.</li>
@@ -193,18 +202,18 @@
 
 <!-- Settings are never cached, so editing js/config.js takes effect on the next load. -->
 <script>document.write('<script src="js/config.js?t=' + Date.now() + '"></' + 'script>')</script>
-<script src="js/nn.js?v=2"></script>
-<script src="js/agent.js?v=2"></script>
-<script src="js/terrain.js?v=2"></script>
-<script src="js/rules.js?v=2"></script>
-<script src="js/world.js?v=2"></script>
-<script src="js/trainer.js?v=2"></script>
-<script src="js/viz.js?v=2"></script>
-<script src="js/store.js?v=2"></script>
-<script src="js/savefile.js?v=2"></script>
-<script src="js/cloud.js?v=2"></script>
-<script src="js/sync.js?v=2"></script>
-<script src="js/pretrained.js?v=2"></script>
-<script src="js/main.js?v=2"></script>
+<script src="js/nn.js?v=4"></script>
+<script src="js/agent.js?v=4"></script>
+<script src="js/terrain.js?v=4"></script>
+<script src="js/rules.js?v=4"></script>
+<script src="js/world.js?v=4"></script>
+<script src="js/trainer.js?v=4"></script>
+<script src="js/viz.js?v=4"></script>
+<script src="js/store.js?v=4"></script>
+<script src="js/savefile.js?v=4"></script>
+<script src="js/cloud.js?v=4"></script>
+<script src="js/sync.js?v=4"></script>
+<script src="js/pretrained.js?v=4"></script>
+<script src="js/main.js?v=4"></script>
 </body>
 </html>

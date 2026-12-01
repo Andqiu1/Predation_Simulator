@@ -25,6 +25,14 @@
     archiveSeats: 0.25,               // chance a game pits one side against the archive
     elite: 0.08,
     parents: 0.3,
+    crossover: 0.6,                   // the rest are copies of one parent
+  };
+  // Conditions and scoring of one game.
+  const GAME = {
+    thirst: 0.75, dayNight: 0.35, stamina: 0.35, // chance each is on
+    preyBurn: 3, thirstTime: 700, handlingSteps: 30,
+    maxEnergy: 1.6, minPredEnergy: 0.35, dryBelow: 0.1,
+    seen: 0.8, predDry: 2.5, preyAge: 5, preyDry: 2, preyMeal: 0.22,
   };
 
   // Play one game. job: { seed, predator: [genome…], prey: [genome…], steps }.
@@ -35,14 +43,14 @@
     c.deferSpawn = true;
     // Vary the realism switches so brains learn to cope with each of them.
     c.ageing = false;
-    c.thirst = NN.random() < 0.75;
-    c.dayNight = NN.random() < 0.35;
-    c.stamina = NN.random() < 0.35;
+    c.thirst = NN.random() < GAME.thirst;
+    c.dayNight = NN.random() < GAME.dayNight;
+    c.stamina = NN.random() < GAME.stamina;
     // Games are short, so prey burn energy faster than in a world: otherwise
     // nobody could starve, and never eating would be a winning strategy.
-    c.moveCostPrey = cfg.moveCostPrey * 3;
-    c.thirstTime = 700;
-    c.handlingSteps = 30; // brisker hunting than in a world, so both sides get practice
+    c.moveCostPrey = cfg.moveCostPrey * GAME.preyBurn;
+    c.thirstTime = GAME.thirstTime;
+    c.handlingSteps = GAME.handlingSteps; // brisker hunting than in a world, so both sides get practice
     const w = new World(c);
     w.hidden = true;
     w.breedingOn = w.immigrationOn = w.learningOn = false;
@@ -67,18 +75,18 @@
     for (let t = 0; t < job.steps; t++) {
       w.step();
       for (const a of w.agents) {
-        if (a.energy > 1.6) a.energy = 1.6; // never too full to play on
-        else if (a.energy < 0.35 && a.type === 'predator') a.energy = 0.35;
+        if (a.energy > GAME.maxEnergy) a.energy = GAME.maxEnergy; // never too full to play on
+        else if (a.energy < GAME.minPredEnergy && a.type === 'predator') a.energy = GAME.minPredEnergy;
         a.seen += a.targetSense;
-        if (a.water < 0.1) a.dry++;
+        if (a.water < GAME.dryBelow) a.dry++;
       }
     }
     const scores = {
       // "seen" is a faint early gradient: staying on prey beats wandering.
-      predator: cast.predator.map((a) => a.kills + (0.8 * a.seen - 2.5 * a.dry) / job.steps),
+      predator: cast.predator.map((a) => a.kills + (GAME.seen * a.seen - GAME.predDry * a.dry) / job.steps),
       // Both sides of the trade count. Pay too much per meal and prey graze under
       // a predator's nose; too little and they hide until they starve.
-      prey: cast.prey.map((a) => (5 * a.age - 2 * a.dry) / job.steps + 0.22 * a.foodEaten),
+      prey: cast.prey.map((a) => (GAME.preyAge * a.age - GAME.preyDry * a.dry) / job.steps + GAME.preyMeal * a.foodEaten),
     };
     const sum = (l, f) => l.reduce((n, a) => n + f(a), 0);
     return {
@@ -227,7 +235,7 @@
         const next = [];
         for (let i = 0; i < elite; i++) next.push(pop[order[i]]);
         while (next.length < N) {
-          const g = NN.random() < 0.6 ? NN.crossover(pick(), pick(), layers) : Float32Array.from(pick());
+          const g = NN.random() < o.crossover ? NN.crossover(pick(), pick(), layers) : Float32Array.from(pick());
           next.push(NN.mutate(g, cfg.mutationRate, cfg.mutationAmount, layers));
         }
         this.pop[type] = next;
@@ -242,6 +250,8 @@
     champions() { return this.best || { predator: this.pop.predator, prey: this.pop.prey }; }
   }
 
+  Trainer.DEFAULTS = DEFAULTS;
+  Trainer.GAME = GAME;
   global.Trainer = Trainer;
   global.playGame = playGame;
 })(window);

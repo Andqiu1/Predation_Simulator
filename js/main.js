@@ -544,7 +544,7 @@
         landSeed: w.landSeed,
         rocks: w.rocks.map((r) => ({ x: r.x, y: r.y, radius: r.radius })),
         hazards: w.hazards.map((h) => ({ x: h.x, y: h.y, radius: h.radius })),
-        agents: w.agents.filter((a) => a.alive).map((a) => ({ x: Math.round(a.x), y: Math.round(a.y), type: a.type, heading: +a.heading.toFixed(2) })),
+        agents: w.agents.filter((a) => a.alive).map((a) => ({ x: Math.round(a.x), y: Math.round(a.y), type: a.type, heading: +a.heading.toFixed(2), sex: w.cfg.sexes ? a.sex : '' })),
         food: w.food.filter((f) => f.active).map((f) => ({ x: Math.round(f.x), y: Math.round(f.y) })),
       },
     });
@@ -703,7 +703,7 @@
       ['Extinctions', num(world.extinctions.predator + world.extinctions.prey)],
     ]);
     const a = world.selected && world.selected.alive ? world.selected : null;
-    el('selTitle').textContent = a ? `${a.type === 'predator' ? 'Predator' : 'Prey'} ${a.id}` : 'Nobody to follow';
+    el('selTitle').textContent = a ? `${a.type === 'predator' ? 'Fox' : 'Hare'} ${a.id}${world.cfg.sexes ? (a.sex === 'f' ? ', female' : ', male') : ''}` : 'Nobody to follow';
     facts(el('selFacts'), a ? [
       ['Age', num(a.age)], ['Energy', a.energy.toFixed(2)],
       ['Generation', num(a.generation)], ['Young', num(a.offspring)],
@@ -915,6 +915,10 @@
   window.addEventListener('resize', () => { if (!world) preview(); });
   // For checking things from the browser console.
   window.Sim = { get world() { return world; }, get card() { return card; } };
+
+  for (const [id, type, sex] of [['key-pm', 'predator', 'm'], ['key-pf', 'predator', 'f'], ['key-hm', 'prey', 'm'], ['key-hf', 'prey', 'f']]) {
+    Viz.drawPortrait(el(id), type, sex);
+  }
 
   Sync.hooks.open = () => (world ? card : null);
   Sync.hooks.save = async () => { if (!(await save())) throw new Error('This browser refused to store the world.'); };
