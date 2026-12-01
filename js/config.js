@@ -5,6 +5,6 @@
  * reach what. Never put a secret or service_role key here.
  */
 window.CLOUD = {
-  url: '', // https://your-project.supabase.co
-  key: '', // sb_publishable_...
+  url: 'https://bpsjxmashjljkulgkgsw.supabase.co', // https://your-project.supabase.co
+  key: 'sb_publishable_WbntE1_TciBdKW1iTUob1Q_NoM3Sp50', // sb_publishable_...
 };
