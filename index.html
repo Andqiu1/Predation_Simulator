@@ -191,7 +191,8 @@
   </div>
 </dialog>
 
-<script src="js/config.js?v=2"></script>
+<!-- Settings are never cached, so editing js/config.js takes effect on the next load. -->
+<script>document.write('<script src="js/config.js?t=' + Date.now() + '"></' + 'script>')</script>
 <script src="js/nn.js?v=2"></script>
 <script src="js/agent.js?v=2"></script>
 <script src="js/terrain.js?v=2"></script>
