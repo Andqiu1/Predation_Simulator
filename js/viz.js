@@ -26,11 +26,7 @@
       earth: rgb('map-earth'), reed: rgb('map-reed'), shade: rgb('map-shade'),
       predator: rgb('map-predator'), predatorDark: rgb('map-predator-dark'), predatorPale: rgb('map-predator-pale'),
       prey: rgb('map-prey'), preyDark: rgb('map-prey-dark'), preyPale: rgb('map-prey-pale'),
-      // Coats: females light, males dark with a stripe, so the sexes differ in
-      // lightness as well as hue.
-      coats: {
-        predatorf: ['vixen', 'predator'], predatorm: ['dogfox', 'predator'], preyf: ['doe', 'prey'], preym: ['buck', 'prey'],
-      },
+      predatorMark: rgb('map-predator-mark'), preyMark: rgb('map-prey-mark'),
       outline: rgb('map-outline'), leaf: rgb('map-leaf'), leafLight: rgb('map-leaf-light'), berry: rgb('map-berry'),
       track: v('map-track'), night: v('map-night'), winter: v('map-winter'), ink: v('map-outline'), splash: v('map-water-1'), blood: v('map-berry'),
       cPred: v('chart-predator'), cPrey: v('chart-prey'), cPlant: v('chart-plant'),
@@ -38,10 +34,6 @@
       excite: v('brain-excite'), inhibit: v('brain-inhibit'), rest: v('brain-rest'), link: v('brain-edge'),
       font: v('font'),
     };
-    for (const k of Object.keys(T.coats)) {
-      const [name, as] = T.coats[k];
-      T.coats[k] = { [as]: rgb('map-' + name), [as + 'Dark']: rgb('map-' + name + '-dark'), [as + 'Pale']: rgb('map-' + name + '-pale') };
-    }
     T.chan = [T.cPred, T.cPrey, T.cPlant, v('brain-terrain')];
     return T;
   }
@@ -165,16 +157,15 @@
     const im = c.createImageData(n, n);
     const ang = (dir / DIRS) * TWO_PI, co = Math.cos(ang), si = Math.sin(ang);
     const size = look === 'thin' ? 0.82 : look === 'fat' ? 1.2 : 1;
-    const coat = sex ? Object.assign({}, t, t.coats[type + sex]) : t;
-    const list = parts(type, Math.sin((frame / FRAMES) * TWO_PI), coat);
-    // Males: a broad dark stripe, and a dark head (foxes) or long dark ears (hares).
-    if (sex === 'm') {
-      if (type === 'predator') list.push([-0.5, 0, 4.4, 1.15, coat.predatorDark], [4.1, 0, 1, 1.7, coat.predatorDark]);
-      else list.push([-1.2, 0, 2.8, 1, coat.preyDark], [1.2, 1.15, 2.3, 0.75, coat.preyDark], [1.2, -1.15, 2.3, 0.75, coat.preyDark]);
-    } else if (sex === 'f') {
-      // Females: a pale back with no stripe.
-      if (type === 'predator') list.push([-1, 0, 3.2, 0.8, coat.predatorPale]);
-      else list.push([-1.4, 0, 1.9, 0.9, coat.preyPale]);
+    const list = parts(type, Math.sin((frame / FRAMES) * TWO_PI), t);
+    // Both sexes share the species' coat. Only the marking differs, and by shape:
+    // males have a stripe along the back, females a band across it.
+    if (sex) {
+      const mark = t[type + 'Mark'], fox = type === 'predator';
+      const back = list.find((p) => p[1] === 0 && p[4] === t[type + 'Dark'] && p[0] < 0);
+      if (back) list.splice(list.indexOf(back), 1); // the plain coat's own back mark
+      if (sex === 'm') list.push(fox ? [-0.8, 0, 3.6, 0.6, mark] : [-1.1, 0, 2.2, 0.55, mark]);
+      else list.push(fox ? [-1.2, 0, 0.7, 2, mark] : [-1.6, 0, 0.6, 2, mark]);
     }
     const cell = new Array(n * n).fill(null);
     for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {

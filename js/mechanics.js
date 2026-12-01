@@ -159,7 +159,7 @@ ${eq(`E_young = min(${f(c.fullEnergy)}, ${f(1 - c.reproTax)} * ${f(c.parentShare
 
     ['Sex and pregnancy', `
 <ul>
-<li><b>Two sexes</b> (default: ${onOff(c.sexes)}). Sex is assigned at birth with probability 0.5. Only opposite sexes may pair. When off, any two eligible agents of a species may pair. Males are drawn dark with a stripe (deep red foxes, slate blue hares) and females light (golden foxes, cream hares).</li>
+<li><b>Two sexes</b> (default: ${onOff(c.sexes)}). Sex is assigned at birth with probability 0.5. Only opposite sexes may pair. When off, any two eligible agents of a species may pair. Both sexes share the coat of their species. Males are marked with a stripe along the back and females with a band across it.</li>
 <li><b>Pregnancy</b> (default: ${onOff(c.pregnancy)}). The female carries the young for ${f(c.gestation)} steps at ${pct(c.carrySlow)} of normal speed, and gives birth at her own position. If she dies first, the young is lost.</li>
 </ul>`],
 
