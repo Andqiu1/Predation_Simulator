@@ -110,9 +110,42 @@
     }
   }
 
+  let terrainCounter = 0;
+
+  const FORMAT = 4; // bump when a saved world can no longer be read
+  const AGENT_FIELDS = ['id', 'type', 'x', 'y', 'heading', 'speed', 'energy', 'fitness', 'alive',
+    'wasEaten', 'age', 'foodEaten', 'kills', 'offspring', 'cooldown', 'digest', 'handling', 'gait', 'generation',
+    'sex', 'water', 'stamina', 'span', 'waterSense', 'drank', 'prevEnergy', 'threat', 'targetSense', 'ate', 'sated', 'radius', 'hue'];
+  // Format 2 had no height field, handling time or brain age.
+  function fromFormat2(d) {
+    const agents = d.agents.map((a) => Object.assign({ handling: 0 }, a, { brain: Object.assign({ age: 0 }, a.brain) }));
+    return Object.assign({}, d, { format: 3, agents, landSeed: (d.rocks[0] ? d.rocks[0].x * 7919 : 1) | 0 });
+  }
+  // Format 3 had fewer senses and none of the realism state.
+  function fromFormat3(d, cfg) {
+    const widen = (g, type) => NN.adapt(g, cfg.layersFor(type)) || g;
+    const stock = (s) => ({
+      predator: s.predator.map((r) => Object.assign({}, r, { genome: widen(r.genome, 'predator') })),
+      prey: s.prey.map((r) => Object.assign({}, r, { genome: widen(r.genome, 'prey') })),
+    });
+    const agents = d.agents.map((a, i) => Object.assign({}, a, {
+      sex: i % 2 ? 'f' : 'm', water: 1, stamina: 1, span: 1, unborn: null, waterSense: 0, drank: 0,
+      brain: Object.assign({}, a.brain, {
+        w: widen(a.brain.w, a.type), birth: widen(a.brain.birth, a.type), trace: null, primed: false,
+      }),
+    }));
+    return Object.assign({}, d, { format: 4, agents, hall: stock(d.hall), founders: stock(d.founders) });
+  }
+  function cloneStock(s) {
+    const c = (r) => Object.assign({}, r, { genome: Float32Array.from(r.genome) });
+    return { predator: s.predator.map(c), prey: s.prey.map(c) };
+  }
+
   class World {
     constructor(cfg) {
       this.cfg = cfg;
+      this.window = { kills: 0, forage: 0, predSteps: 0, preySteps: 0 };
+      this.extinctions = { predator: 0, prey: 0 };
       this.w = cfg.width;
       this.h = cfg.height;
 
@@ -144,20 +177,19 @@
       this.agentGrid = new Grid(this.w, this.h, 64);
       this.foodGrid = new Grid(this.w, this.h, 64);
 
-      // Brains / hues used to seed the INITIAL population only. null = fresh
-      // random brains (watch-from-scratch); non-null = a loaded snapshot.
-      this.initPreyBrains = null;
-      this.initPredBrains = null;
-      this.initPreyHues = null;
-      this.initPredHues = null;
+      // Genomes used to seed the INITIAL population only. null = random brains.
+      this.init = null; // { predator: [genome…], prey: [genome…] }
 
       this.mode = 'scratch';   // 'scratch' | 'trained' — how the world was seeded
       this.selected = null;    // agent whose brain is shown in the NN panel
       this.founders = { predator: [], prey: [] }; // seed stock for immigrants
+      this.breedingOn = true;
       this.immigrationOn = cfg.immigrationOn;
       this.learningOn = cfg.learningOn;
 
-      this.spawnInitial();
+      this.hall = { predator: [], prey: [] };
+      this.hidden = false;   // true while quick-simulating: skip cosmetic work
+      if (!cfg.deferSpawn) this.spawnInitial();
     }
 
     // ---- setup -------------------------------------------------------------
@@ -168,11 +200,11 @@
       this._spawnTerrain();      // rocks + bogs first, so life spawns clear of them
 
       this.agents = [];
-      this._spawnSpecies('predator', cfg.numPredators, this.initPredBrains, this.initPredHues);
-      this._spawnSpecies('prey', cfg.numPrey, this.initPreyBrains, this.initPreyHues);
+      this._spawnSpecies('predator', cfg.numPredators);
+      this._spawnSpecies('prey', cfg.numPrey);
 
-      this.food = [];
-      for (let i = 0; i < cfg.numFood; i++) this.food.push(this.newFood());
+      this.hall = { predator: [], prey: [] };
+      this._spawnFood();
 
       this.corpses = [];
       this.fx = [];
@@ -183,46 +215,35 @@
       this.totalForage = 0;
       this.history = [];
       this.sampleEvery = 8;
+      this.window = { kills: 0, forage: 0, predSteps: 0, preySteps: 0 };
       this.extinct = { predator: null, prey: null };
-      this.terrainVersion++;
+      this.extinctions = { predator: 0, prey: 0 };
+      this.terrainVersion = ++terrainCounter;
       this.selected = this.getBestAlive('predator') || this.getBestAlive('prey');
     }
 
-    // Scatter rocks and bogs. Rocks are nudged apart from one another so they
-    // don't fuse into one big wall; bogs may sit anywhere (even over a rock,
-    // which just reads as a boulder in a puddle). Each rock also gets a ring of
-    // jittered radius multipliers so the renderer can draw it as an irregular
-    // boulder — collision and sight-blocking still use the plain circle.
+    // The land itself (see terrain.js), plus a coarse map of soil quality.
     _spawnTerrain() {
-      const cfg = this.cfg;
-      this.rocks = [];
-      this.hazards = [];
+      const land = Terrain.generate(this.cfg);
+      this.landSeed = land.seed;
+      this.rocks = land.rocks;
+      this.hazards = land.hazards;
+      this._mapSoil();
+    }
 
-      for (let i = 0; i < cfg.numRocks; i++) {
-        const radius = cfg.rockMinR + Math.random() * (cfg.rockMaxR - cfg.rockMinR);
-        let x = 0, y = 0;
-        for (let t = 0; t < 24; t++) {
-          x = radius + Math.random() * (this.w - radius * 2);
-          y = radius + Math.random() * (this.h - radius * 2);
-          let ok = true;
-          for (const r of this.rocks) {
-            const dd = Math.hypot(x - r.x, y - r.y);
-            if (dd < radius + r.radius + 26) { ok = false; break; }
-          }
-          if (ok) break;
-        }
-        const verts = [];
-        const n = 11 + ((Math.random() * 4) | 0);
-        for (let k = 0; k < n; k++) verts.push(0.82 + Math.random() * 0.30);
-        this.rocks.push({ x, y, radius, verts });
-      }
+    _mapSoil() {
+      const cols = (this.soilCols = Math.ceil(this.w / 12) + 1), rows = Math.ceil(this.h / 12) + 1;
+      const soil = (this.soil = new Float32Array(cols * rows));
+      const land = { seed: this.landSeed, hazards: this.hazards };
+      for (let j = 0; j < rows; j++)
+        for (let i = 0; i < cols; i++) soil[j * cols + i] = Terrain.fertility(land, i * 12, j * 12);
+    }
+    _soilAt(x, y) { return this.soil[((y / 12) | 0) * this.soilCols + ((x / 12) | 0)]; }
 
-      for (let i = 0; i < cfg.numHazards; i++) {
-        const radius = cfg.hazardMinR + Math.random() * (cfg.hazardMaxR - cfg.hazardMinR);
-        const x = radius + Math.random() * (this.w - radius * 2);
-        const y = radius + Math.random() * (this.h - radius * 2);
-        this.hazards.push({ x, y, radius, seed: Math.random() * 100 });
-      }
+    // Scatter plants that were already growing when the world began.
+    _spawnFood() {
+      this.food = [];
+      for (let i = 0; i < this.cfg.numFood; i++) this.food.push(this.newFood());
     }
 
     // Create `count` agents of a species, each with its own brain (a loaded
@@ -230,37 +251,26 @@
     // The genomes are also banked as "founders" so immigrants (and post-
     // extinction recolonisers) can draw on the same stock the world was seeded
     // from, be it random or pre-trained.
-    _spawnSpecies(type, count, brains, hues) {
+    _spawnSpecies(type, count) {
       const base = type === 'predator' ? 7 : 5;
+      const brains = this.init && this.init[type];
       const founders = [];
-      const nb = brains ? brains.length : 0;
       for (let i = 0; i < count; i++) {
         const brain = new NN.NeuralNet(this.cfg.layersFor(type));
-        // Cycle through the loaded genomes if there are fewer than `count`, so
-        // every seeded animal starts from a trained brain (with repeats), not a
-        // random one — a snapshot with few survivors still fills the clearing
-        // with competent stock. Fresh random brains only for scratch mode.
-        if (nb > 0) {
-          const k = i % nb;
-          brain.fromGenome(brains[k]);
-          const s2 = this._freeSpot(base + 4);
-          const a2 = new Agent(type, s2.x, s2.y, brain);
-          a2.hue = hues && hues[k] != null ? hues[k] : Math.random() * 360;
-          this.agents.push(a2);
-          founders.push({ genome: brain.toGenome(), hue: a2.hue });
-          continue;
-        }
+        // Cycle through the loaded genomes if there are fewer than `count`.
+        if (brains && brains.length) brain.fromGenome(brains[i % brains.length]);
         const s = this._freeSpot(base + 4);
-        const a = new Agent(type, s.x, s.y, brain);
-        a.hue = Math.random() * 360;
+        const a = new Agent(type, s.x, s.y, brain, this.cfg);
         this.agents.push(a);
-        founders.push({ genome: brain.toGenome(), hue: a.hue });
+        founders.push({ genome: brain.toGenome(), hue: a.hue, generation: 0 });
       }
       this.founders[type] = founders;
     }
 
     newFood() {
-      const s = this._freeSpot(6);
+      // Seeds fall anywhere but mostly take where the soil is good.
+      let s = this._freeSpot(6);
+      for (let t = 0; t < 6 && NN.random() > 0.12 + this._soilAt(s.x, s.y); t++) s = this._freeSpot(6);
       return { x: s.x, y: s.y, active: true, radius: 3, age: 0 };
     }
 
@@ -288,6 +298,15 @@
         const hz = this.hazards[i];
         const dx = x - hz.x, dy = y - hz.y;
         if (dx * dx + dy * dy < hz.radius * hz.radius) return true;
+      }
+      return false;
+    }
+
+    _atWater(x, y) {
+      const reach = this.cfg.drinkReach;
+      for (let i = 0; i < this.hazards.length; i++) {
+        const h = this.hazards[i], dx = x - h.x, dy = y - h.y, r = h.radius + reach;
+        if (dx * dx + dy * dy < r * r) return true;
       }
       return false;
     }
@@ -334,14 +353,14 @@
     // settles for merely rock-free, and only then for anywhere at all.
     _freeSpot(pad) {
       for (let t = 0; t < 40; t++) {
-        const x = Math.random() * this.w, y = Math.random() * this.h;
+        const x = NN.random() * this.w, y = NN.random() * this.h;
         if (!this._inRock(x, y, pad) && !this._inHazard(x, y)) return { x, y };
       }
       for (let t = 0; t < 20; t++) {
-        const x = Math.random() * this.w, y = Math.random() * this.h;
+        const x = NN.random() * this.w, y = NN.random() * this.h;
         if (!this._inRock(x, y, pad)) return { x, y };
       }
-      return { x: Math.random() * this.w, y: Math.random() * this.h };
+      return { x: NN.random() * this.w, y: NN.random() * this.h };
     }
 
     _rebuildGrids() {
@@ -369,94 +388,176 @@
     sense(agent) {
       const cfg = this.cfg;
       const isPred = agent.type === 'predator';
-      const range = isPred ? cfg.predVisionRange : cfg.visionRange;
+      // Night shortens sight, less so for hunters.
+      const dark = this.darkness();
+      const range = (isPred ? cfg.predVisionRange : cfg.visionRange) * (1 - dark * (isPred ? 0.3 : 0.5));
       const fov = isPred ? cfg.predFov : cfg.preyFov;
-      const sectors = cfg.visionSectors;
-      const chans = cfg.visionChannels;
-      const sectorW = fov / sectors;
-      const half = fov / 2;
-      const range2 = range * range;
-      const vals = new Float32Array(sectors * chans);
-      // World-space position of the strongest thing seen in each sector/channel,
-      // so the viewer can draw a ray from the agent to exactly what it perceives.
-      const hits = new Array(sectors * chans).fill(null);
+      const sectors = cfg.visionSectors, chans = cfg.visionChannels;
+      const sectorW = fov / sectors, half = fov / 2;
+      const n = sectors * chans;
+      let S = agent.sensors;
+      if (!S) {
+        S = agent.sensors = {
+          vals: new Float32Array(n), angs: new Float32Array(n),
+          hx: new Float32Array(n), hy: new Float32Array(n),
+          range, sectors, chans, sectorW, half,
+        };
+      }
+      S.range = range;
+      const vals = S.vals, angs = S.angs;
+      vals.fill(0);
+      const ax = agent.x, ay = agent.y, heading = agent.heading, range2 = range * range;
+      // Only terrain within sight can block or be seen; test against just that.
+      const allRocks = this.rocks, allHazards = this.hazards;
+      const nearby = (c) => {
+        const dx = c.x - ax, dy = c.y - ay, r = range + c.radius;
+        return dx * dx + dy * dy < r * r;
+      };
+      this.rocks = allRocks.filter(nearby);
+      this.hazards = allHazards.filter(nearby);
       const hasRocks = this.rocks.length > 0;
 
-      // sizeFactor scales the signal: a fat, obese target is "noticed more" than a
-      // skinny one (food passes 1). We only pay for the rock occlusion test on a
-      // target that would actually become the new strongest in its sector.
+      let mate = null, mateD = range2;
+      const wantsMate = this._canBreed(agent);
       const consider = (ox, oy, channel, sizeFactor) => {
-        const dx = ox - agent.x, dy = oy - agent.y;
+        const dx = ox - ax, dy = oy - ay;
         const d2 = dx * dx + dy * dy;
         if (d2 > range2 || d2 === 0) return;
-        const ang = wrapAngle(Math.atan2(dy, dx) - agent.heading);
+        const ang = wrapAngle(Math.atan2(dy, dx) - heading);
         if (ang < -half || ang > half) return;
-        let sec = Math.floor((ang + half) / sectorW);
-        if (sec < 0) sec = 0; else if (sec >= sectors) sec = sectors - 1;
-        let intensity = (1 - Math.sqrt(d2) / range) * (sizeFactor || 1); // nearer/bigger = stronger
+        let sec = ((ang + half) / sectorW) | 0;
+        if (sec >= sectors) sec = sectors - 1;
+        let intensity = (1 - Math.sqrt(d2) / range) * sizeFactor; // nearer/bigger = stronger
         if (intensity > 1) intensity = 1;
         const idx = sec * chans + channel;
+        // Only pay for the rock occlusion test on a would-be new strongest.
         if (intensity > vals[idx]) {
-          if (hasRocks && this._blocked(agent.x, agent.y, ox, oy)) return; // can't see through rock
+          if (hasRocks && this._blocked(ax, ay, ox, oy)) return;
           vals[idx] = intensity;
-          hits[idx] = { x: ox, y: oy };
+          angs[idx] = ang;
+          S.hx[idx] = ox; S.hy[idx] = oy;
         }
       };
 
-      this.agentGrid.forEach(agent.x, agent.y, range, (o) => {
+      this.agentGrid.forEach(ax, ay, range, (o) => {
         if (o === agent || !o.alive) return;
         consider(o.x, o.y, o.type === 'predator' ? 0 : 1, o.radius / o.baseRadius);
+        if (wantsMate && o.type === agent.type && this._compatible(agent, o) && this._canBreed(o)) {
+          const dx = o.x - ax, dy = o.y - ay, d2 = dx * dx + dy * dy;
+          if (d2 < mateD) { mateD = d2; mate = o; }
+        }
       });
-      this.foodGrid.forEach(agent.x, agent.y, range, (f) => {
+      // Predators don't eat plants, but the channel still tells them where prey gather.
+      this.foodGrid.forEach(ax, ay, range, (f) => {
         if (f.active) consider(f.x, f.y, 2, 1);
       });
 
       // Obstacle channel: one ray down the centre of each sector, reporting how
       // close the nearest rock / bog / wall is in that direction.
       for (let s = 0; s < sectors; s++) {
-        const ang = agent.heading - half + (s + 0.5) * sectorW;
+        const ang = heading - half + (s + 0.5) * sectorW;
         const dirx = Math.cos(ang), diry = Math.sin(ang);
-        const d = this._terrainRay(agent.x, agent.y, dirx, diry, range);
+        const d = this._terrainRay(ax, ay, dirx, diry, range);
         if (d < range) {
           const idx = s * chans + 3;
           vals[idx] = 1 - d / range;
-          hits[idx] = { x: agent.x + dirx * d, y: agent.y + diry * d };
+          S.hx[idx] = ax + dirx * d; S.hy[idx] = ay + diry * d;
         }
       }
 
-      // Body & danger senses layered on top of vision.
-      let hunger = (cfg.fullEnergy - agent.energy) / cfg.fullEnergy; // 1 = starving
-      if (hunger < 0) hunger = 0; else if (hunger > 1) hunger = 1;
-      let fullness = (agent.energy - cfg.fullEnergy) / (cfg.lethalEnergy - cfg.fullEnergy);
-      if (fullness < 0) fullness = 0; else if (fullness > 1) fullness = 1; // 1 = about to gorge
-      let threat = 0; // strongest predator seen anywhere — "danger is near"
-      for (let s = 0; s < sectors; s++) { const v = vals[s * chans]; if (v > threat) threat = v; }
-      // Strongest sighting of what THIS animal eats (prey→food ch2, pred→prey ch1)
-      // — used by learning to reward closing in on a meal.
-      const foodChan = isPred ? 1 : 2;
-      let targetSense = 0;
-      for (let s = 0; s < sectors; s++) { const v = vals[s * chans + foodChan]; if (v > targetSense) targetSense = v; }
-      const inHaz = this._inHazard(agent.x, agent.y) ? 1 : 0;
+      // Strongest predator sighting, and strongest sighting of a meal.
+      const mealChan = isPred ? 1 : 2;
+      let threat = 0, threatAng = 0, target = 0, targetAng = 0;
+      for (let s = 0; s < sectors; s++) {
+        const t = s * chans, m = t + mealChan;
+        if (vals[t] > threat) { threat = vals[t]; threatAng = angs[t]; }
+        if (vals[m] > target) { target = vals[m]; targetAng = angs[m]; }
+      }
+      const closing = (now, before) => {
+        if (now === 0 || before === 0) return 0;
+        const v = (now - before) * 20;
+        return v > 1 ? 1 : v < -1 ? -1 : v;
+      };
 
-      const base = sectors * chans;
-      const input = new Float32Array(base + 5);
+      const input = agent.input;
       input.set(vals, 0);
-      input[base] = hunger;
-      input[base + 1] = fullness;
-      input[base + 2] = agent.speed / agent.maxSpeed;
-      input[base + 3] = inHaz;
-      input[base + 4] = threat;
+      let hunger = (cfg.fullEnergy - agent.energy) / cfg.fullEnergy; // 1 = starving
+      hunger = hunger < 0 ? 0 : hunger > 1 ? 1 : hunger;
+      let fullness = (agent.energy - cfg.fullEnergy) / (cfg.lethalEnergy - cfg.fullEnergy);
+      fullness = fullness < 0 ? 0 : fullness > 1 ? 1 : fullness; // 1 = about to gorge
+      input[n] = hunger;
+      input[n + 1] = fullness;
+      input[n + 2] = agent.speed / agent.maxSpeed;
+      input[n + 3] = this._inHazard(ax, ay) ? 1 : 0;
+      input[n + 4] = threat;
+      input[n + 5] = target ? Math.sin(targetAng) : 0;
+      input[n + 6] = target ? Math.cos(targetAng) : 0;
+      input[n + 7] = closing(target, agent.targetSense);
+      input[n + 8] = threat ? Math.sin(threatAng) : 0;
+      input[n + 9] = threat ? Math.cos(threatAng) : 0;
+      input[n + 10] = closing(threat, agent.threat);
+      input[n + 11] = agent.lastOutput[0];
+      input[n + 12] = this._inRock(ax, ay, cfg.coverPad) ? 1 : 0;
 
-      agent.threat = threat;         // remembered for the learning reward (danger)
-      agent.targetSense = targetSense; // …and for the "closing on a meal" reward
-      agent.sensors = { vals, hits, range, sectors, chans, sectorW, half };
+      // Animals smell water from afar, over rocks and all.
+      let wa = 0, wn = 0;
+      if (cfg.thirst) {
+        let best = 1e9, spot = null;
+        for (const h of allHazards) {
+          const d = Math.hypot(h.x - ax, h.y - ay) - h.radius;
+          if (d < best) { best = d; spot = h; }
+        }
+        if (spot) {
+          wa = Math.atan2(spot.y - ay, spot.x - ax) - heading;
+          wn = best < 0 ? 1 : Math.max(0.05, 1 - best / 400);
+        }
+      }
+      input[n + 13] = cfg.thirst ? 1 - agent.water : 0;
+      input[n + 14] = wn ? Math.sin(wa) : 0;
+      input[n + 15] = wn ? Math.cos(wa) : 0;
+      input[n + 16] = wn;
+      input[n + 17] = dark;
+      input[n + 18] = cfg.stamina ? 1 - agent.stamina : 0;
+      const ma = mate ? Math.atan2(mate.y - ay, mate.x - ax) - heading : 0;
+      input[n + 19] = mate ? Math.sin(ma) : 0;
+      input[n + 20] = mate ? Math.cos(ma) : 0;
+      input[n + 21] = mate ? 1 - Math.sqrt(mateD) / range : 0;
+      agent.waterSense = wn;
+
+      this.rocks = allRocks;
+      this.hazards = allHazards;
+      agent.threat = threat;
+      agent.targetSense = target;
       return input;
     }
+
+    // 0 in daylight, 1 in the middle of the night.
+    darkness() {
+      if (!this.cfg.dayNight) return 0;
+      const t = (this.steps / this.cfg.dayLength) % 1; // day for the first 60%
+      return t < 0.6 ? 0 : Math.sin(((t - 0.6) / 0.4) * Math.PI);
+    }
+    // Plant growth multiplier: 1 in spring and autumn, highest in summer.
+    season() {
+      if (!this.cfg.seasons) return 1;
+      return 1 + 0.75 * Math.sin((this.steps / this.cfg.yearLength) * TWO_PI);
+    }
+
+    _canBreed(a) {
+      const cfg = this.cfg;
+      return a.alive && a.cooldown <= 0 && !a.unborn && a.age >= cfg.reproMinAge &&
+        a.energy >= (a.type === 'prey' ? cfg.preyReproEnergy : cfg.predReproEnergy);
+    }
+    _compatible(a, b) { return !this.cfg.sexes || a.sex !== b.sex; }
 
     // ---- one simulation step ----------------------------------------------
 
     step() {
       const cfg = this.cfg;
+      const learnParams = {
+        rate: cfg.learnRate, criticRate: cfg.learnCriticRate, gamma: cfg.learnGamma,
+        trace: cfg.learnTrace, anchor: cfg.learnAnchor,
+      };
       this._rebuildGrids();
 
       // Phase 1: every agent senses and thinks against the SAME snapshot of
@@ -466,23 +567,36 @@
         if (!a.alive) continue;
 
         // Body condition drives size: skinny when starving, obese when over-full.
-        a.radius = a.baseRadius * bodyRadiusMult(a.energy, cfg);
-        a.prevEnergy = a.energy;             // baselines for this step's learning reward
-        a.prevTargetSense = a.targetSense;   // (last step's sightings, for shaping deltas)
-        a.prevThreat = a.threat;
+        a.radius = a.baseRadius * (cfg.bodyCondition ? bodyRadiusMult(a.energy, cfg) : 1);
+        const oldWater = a.waterSense || 0;
+        const oldTarget = a.targetSense, oldThreat = a.threat;
+        const input = this.sense(a);
 
-        // With learning on, a little exploration jitter rides on the outputs;
-        // reinforce() then credits the jitter that led to reward. The jitter
-        // anneals with age: juveniles explore boldly, adults mostly exploit what
-        // they've learned, so the noise cost is paid young and repaid for life.
+        // Exploration anneals with age: juveniles try things, adults mostly
+        // use what they know.
         let sigma = 0;
         if (this.learningOn) {
           const f = 1 - a.age / cfg.learnExploreAnneal;
           sigma = cfg.learnExplore * (f > cfg.learnExploreFloor ? f : cfg.learnExploreFloor);
         }
-        const out = a.brain.forward(this.sense(a), sigma); // [steer, throttle] in [-1, 1]
-        a.lastOutput[0] = out[0];
-        a.lastOutput[1] = out[1];
+        const out = a.brain.forward(input, sigma); // [steer, throttle], about [-1, 1]
+        if (this.learningOn) {
+          // Reward for everything since the last decision. A meal that was just
+          // eaten vanishes from sight; that must not read as "lost the meal".
+          // A full animal gets no credit for chasing food it won't eat.
+          let reward = a.energy - a.prevEnergy;
+          if (!a.ate && !a.sated) reward += cfg.learnApproach * (a.targetSense - oldTarget);
+          if (a.type === 'prey') reward -= cfg.learnDanger * (a.threat - oldThreat);
+          // Thirsty animals are rewarded for nearing water and for drinking.
+          if (cfg.thirst) reward += cfg.learnApproach * (1 - a.water) * ((a.waterSense || 0) - oldWater) + (a.drank || 0);
+          a.brain.learn(reward, learnParams);
+        } else if (a.brain.primed) a.brain.forget();
+        a.prevEnergy = a.energy;
+        a.drank = 0;
+        a.ate = false;
+        a.sated = a.energy >= a.satiated;
+        a.lastOutput[0] = out[0] < -1 ? -1 : out[0] > 1 ? 1 : out[0];
+        a.lastOutput[1] = out[1] < -1 ? -1 : out[1] > 1 ? 1 : out[1];
       }
 
       // Phase 2: everyone acts on their decision, then pays for it.
@@ -497,7 +611,22 @@
         const throttle = (a.lastOutput[1] + 1) / 2; // 0..1
 
         const inHaz = this._inHazard(a.x, a.y);
-        let mult = bodySpeedMult(a.energy, cfg);        // hunger / over-full slows you
+        let mult = cfg.bodyCondition ? bodySpeedMult(a.energy, cfg) : 1; // hunger / over-full slows you
+        if (a.unborn) mult *= 0.85;                     // carrying young slows you
+        if (cfg.stamina) {
+          if (a.stamina <= 0.05) mult *= 0.6;           // worn out
+          a.stamina += throttle > 0.7 ? -cfg.sprintCost * (throttle - 0.7) / 0.3 : cfg.restGain;
+          a.stamina = a.stamina < 0 ? 0 : a.stamina > 1 ? 1 : a.stamina;
+        }
+        if (cfg.thirst) {
+          a.water = Math.max(0, a.water - 1 / cfg.thirstTime);
+          if (a.water < 0.97 && this._atWater(a.x, a.y)) {
+            const sip = Math.min(1 - a.water, cfg.drinkRate);
+            a.water += sip;
+            a.drank = (a.drank || 0) + sip * 0.5;
+          }
+          if (a.water <= 0) a.energy -= cfg.parchedDrain; // parched
+        }
         if (a.digest > 0) { mult *= cfg.digestSlow; a.digest--; } // a fresh meal slows you
         if (inHaz) mult *= cfg.hazardSlow;              // bogs slow you
         a.speed = (0.25 + 0.75 * throttle) * a.maxSpeed * mult;
@@ -534,30 +663,35 @@
 
         a.age++;
         if (a.cooldown > 0) a.cooldown--;
+        if (a.handling > 0) a.handling--;
         if (a.type === 'prey') {
+          this.window.preySteps++;
           a.energy -= cfg.moveCostPrey * (0.5 + a.speed / a.maxSpeed);
           a.fitness += 0.01; // longevity score (spotlight only — survival itself is the selection)
         } else {
+          this.window.predSteps++;
           a.energy -= cfg.baseCostPred + cfg.moveCostPred * (a.speed / a.maxSpeed);
           a.fitness += 0.002;
         }
         if (inHaz) {
-          a.energy -= cfg.hazardDrain; // bogs bleed energy
-          if (a.speed > 0.6 && Math.random() < 0.06) this._addFx(a.x, a.y, 'splash');
+          // Drinkers who wade in don't pay for it.
+          if (!cfg.thirst || a.water > 0.97) a.energy -= cfg.hazardDrain; // bogs bleed energy
+          if (!this.hidden && a.speed > 0.6 && Math.random() < 0.06) this._addFx(a.x, a.y, 'splash');
         }
 
         if (a.energy <= 0) {
           a.energy = 0;
           a.alive = false;                       // starved
-        } else if (a.energy >= cfg.lethalEnergy) {
+        } else if (cfg.ageing && a.age > a.span * (a.type === 'prey' ? cfg.preyLifespan : cfg.predLifespan)) {
+          a.alive = false;                       // old age
+        } else if (cfg.bodyCondition && a.energy >= cfg.lethalEnergy) {
           a.alive = false;                       // gorged to death
         }
       }
 
       this._rebuildGrids();  // positions changed; contact queries need fresh buckets
       this.handleEating();
-      this.learn();          // each animal adapts its own brain from the outcome
-      this.reproduce();      // continuous, energy-driven sexual breeding
+      if (this.breedingOn) this.reproduce(); // continuous, energy-driven sexual breeding
       this.immigrate();      // occasional wanderers from the wider forest
       this.replenishFood();  // food ages and spreads into empty space
       this.pruneDead();      // corpses linger briefly, then fade
@@ -578,31 +712,32 @@
       if (!this.immigrationOn) return;
       const cfg = this.cfg;
       if (this.steps % cfg.immigrationInterval !== 0) return;
+      for (const type of ['predator', 'prey'])
+        for (const r of this.hall[type]) r.score *= cfg.hallFade;
 
       const tryOne = (type, below, chance) => {
         if (this.countAlive(type) >= below) return;
-        if (Math.random() >= chance) return;
+        if (NN.random() >= chance) return;
         const layers = cfg.layersFor(type);
-        const living = this.agents.filter((a) => a.type === type && a.alive);
-        let genome, hue;
-        if (living.length > 0) {
-          const src = living[(Math.random() * living.length) | 0];
-          genome = src.brain.toGenome();
-          hue = src.hue;
-        } else {
-          const stock = this.founders[type];
-          if (!stock || stock.length === 0) return;
-          const f = stock[(Math.random() * stock.length) | 0];
-          genome = f.genome.slice();
-          hue = f.hue;
-        }
-        NN.mutate(genome, cfg.mutationRate, cfg.mutationAmount);
+        // Two parents from the hall of fame; founders only before anyone has
+        // earned a place in it.
+        const stock = this.hall[type].length >= 2 ? this.hall[type] : this.founders[type];
+        if (!stock || stock.length === 0) return;
+        const pick = () => {
+          const a = stock[(NN.random() * stock.length) | 0], b = stock[(NN.random() * stock.length) | 0];
+          return (a.score || 0) >= (b.score || 0) ? a : b;
+        };
+        const p = pick(), q = pick();
+        const genome = NN.crossover(p.genome, q.genome, layers);
+        NN.mutate(genome, cfg.mutationRate, cfg.mutationAmount, layers);
         const brain = new NN.NeuralNet(layers).fromGenome(genome);
+        const hue = p.hue;
         // Wanderers arrive at the edge, as if walking in from the treeline.
         const s = this._edgeSpot(type === 'predator' ? 11 : 9);
-        const a = new Agent(type, s.x, s.y, brain);
+        const a = new Agent(type, s.x, s.y, brain, this.cfg);
         a.hue = ((hue + NN.randn() * 5) % 360 + 360) % 360;
-        a.energy = 1.3; // arrives with a little reserve from its travels
+        a.generation = Math.max(p.generation, q.generation) + 1;
+        a.energy = a.prevEnergy = 1.3; // arrives with a little reserve from its travels
         this.agents.push(a);
       };
 
@@ -610,16 +745,35 @@
       tryOne('predator', cfg.predImmigrateBelow, cfg.predImmigrateChance);
     }
 
+    // Offer a dead animal a place in its species' hall of fame.
+    _enshrine(a) {
+      const score = a.type === 'predator'
+        ? a.kills + 1.5 * a.offspring
+        : 0.35 * a.foodEaten + 1.5 * a.offspring + a.age / 800;
+      if (score < 1) return;
+      const hall = this.hall[a.type], size = this.cfg.hallSize;
+      let slot = hall.length;
+      if (hall.length >= size) {
+        slot = 0;
+        for (let i = 1; i < hall.length; i++) if (hall[i].score < hall[slot].score) slot = i;
+        if (hall[slot].score >= score) return;
+      }
+      hall[slot] = {
+        genome: a.brain.heritable(this.cfg.inheritLearned),
+        hue: a.hue, generation: a.generation, score,
+      };
+    }
+
     // A free spot near a random edge of the arena (for arriving wanderers).
     _edgeSpot(pad) {
       for (let t = 0; t < 30; t++) {
-        const edge = (Math.random() * 4) | 0;
+        const edge = (NN.random() * 4) | 0;
         let x, y;
         const m = 12;
-        if (edge === 0) { x = m + Math.random() * 40; y = Math.random() * this.h; }
-        else if (edge === 1) { x = this.w - m - Math.random() * 40; y = Math.random() * this.h; }
-        else if (edge === 2) { x = Math.random() * this.w; y = m + Math.random() * 40; }
-        else { x = Math.random() * this.w; y = this.h - m - Math.random() * 40; }
+        if (edge === 0) { x = m + NN.random() * 40; y = NN.random() * this.h; }
+        else if (edge === 1) { x = this.w - m - NN.random() * 40; y = NN.random() * this.h; }
+        else if (edge === 2) { x = NN.random() * this.w; y = m + NN.random() * 40; }
+        else { x = NN.random() * this.w; y = this.h - m - NN.random() * 40; }
         if (!this._inRock(x, y, pad) && !this._inHazard(x, y)) return { x, y };
       }
       return this._freeSpot(pad);
@@ -631,12 +785,12 @@
       for (let i = 0; i < this.agents.length; i++) {
         const p = this.agents[i];
         if (p.type !== 'predator' || !p.alive) continue;
-        if (p.energy >= p.satiated) continue; // well-fed: not hunting right now
+        if (p.energy >= p.satiated || p.handling > 0) continue; // fed, or busy with its last catch
         // Reach covers the fattest possible prey body plus a contact pad, with
         // a margin for the movement since the grid was rebuilt.
         this.agentGrid.forEach(p.x, p.y, p.radius + 14, (q) => {
           if (q.type !== 'prey' || !q.alive) return;
-          if (p.energy >= p.satiated) return;   // filled up mid-bite — stop hunting
+          if (p.energy >= p.satiated || p.handling > 0) return;
           const dx = q.x - p.x, dy = q.y - p.y;
           const r = p.radius + q.radius + 2;
           if (dx * dx + dy * dy < r * r) {
@@ -644,8 +798,11 @@
             q.alive = false;
             q.wasEaten = true;
             p.kills++;
+            p.ate = true;
+            this.window.kills++;
             p.fitness += 1.0;
             p.energy += cfg.preyEnergyOnKill; // no cap — over-eating is possible
+            p.handling = cfg.handlingSteps;   // must eat this one before the next
             p.digest = cfg.digestSteps;       // a fresh meal slows you down
             this.totalKills++;
             this._addFx(q.x, q.y, 'kill');
@@ -665,37 +822,15 @@
           if (dx * dx + dy * dy < r * r) {
             food.active = false;
             q.foodEaten++;
+            q.ate = true;
+            this.window.forage++;
             q.fitness += 0.6;
             q.energy += cfg.foodEnergy; // no cap — over-eating is possible
             q.digest = cfg.digestSteps;
             this.totalForage++;
-            if (Math.random() < 0.5) this._addFx(food.x, food.y, 'eat');
+            if (!this.hidden && Math.random() < 0.5) this._addFx(food.x, food.y, 'eat');
           }
         });
-      }
-    }
-
-    // Lifetime learning. After the step's outcome is settled (moved, metabolised,
-    // ate), every animal gets a reward and nudges its own brain toward what just
-    // worked. The reward is mostly the energy it gained or lost this step — so a
-    // catch or a good graze is strongly reinforced, idle wandering mildly
-    // discouraged — plus, for prey, a penalty for how near a predator loomed, so
-    // they come to value fleeing and cover for their own sake, not only after
-    // the fatal moment (by which point there is nothing left to learn).
-    learn() {
-      if (!this.learningOn) return;
-      const cfg = this.cfg;
-      const p = { rate: cfg.learnRate, trace: cfg.learnTrace, baseline: cfg.learnBaseline };
-      for (let i = 0; i < this.agents.length; i++) {
-        const a = this.agents[i];
-        if (!a.alive) continue;
-        // Sparse energy reward (eating spikes it) + dense shaping: closing on a
-        // meal is good; for prey, closing on a predator is bad. The shaping is
-        // what the eligibility traces spread over the whole approach.
-        let reward = (a.energy - a.prevEnergy)
-          + cfg.learnApproach * (a.targetSense - a.prevTargetSense);
-        if (a.type === 'prey') reward -= cfg.learnDanger * (a.threat - a.prevThreat);
-        a.brain.reinforce(reward, p);
       }
     }
 
@@ -703,7 +838,7 @@
     // the renderer fades them out. The list is capped so a mass die-off can't
     // let it balloon, and it is only worth spawning near real-time speeds.
     _addFx(x, y, kind) {
-      if (this.fx.length > 240) return;
+      if (this.hidden || this.fx.length > 240) return;
       const ttl = kind === 'kill' ? 34 : kind === 'splash' ? 22 : 18;
       this.fx.push({ x, y, kind, ttl, max: ttl, seed: Math.random() });
     }
@@ -731,9 +866,7 @@
       const newborns = [];
       const paired = new Set();
 
-      const eligible = (a) =>
-        a.alive && !paired.has(a) && a.cooldown <= 0 && a.age >= cfg.reproMinAge &&
-        a.energy >= (a.type === 'prey' ? cfg.preyReproEnergy : cfg.predReproEnergy);
+      const eligible = (a) => !paired.has(a) && this._canBreed(a);
 
       // Chance this pairing yields a child given local crowding of its own
       // kind: 1 when uncrowded, tapering to 0 as neighbours exceed comfort+span.
@@ -762,31 +895,25 @@
         const radius = isPrey ? cfg.matingRadius : cfg.predMatingRadius;
 
         // Crowding may cost this animal its chance to breed this step.
-        if (Math.random() >= breedChance(a)) continue;
+        if (NN.random() >= breedChance(a)) continue;
 
         // Find the nearest eligible partner of the same species.
         let mate = null, bestD = radius * radius;
         this.agentGrid.forEach(a.x, a.y, radius, (b) => {
-          if (b === a || b.type !== a.type || !eligible(b)) return;
+          if (b === a || b.type !== a.type || !this._compatible(a, b) || !eligible(b)) return;
           const dx = b.x - a.x, dy = b.y - a.y;
           const d2 = dx * dx + dy * dy;
           if (d2 < bestD) { bestD = d2; mate = b; }
         });
         if (!mate) continue;
 
-        // Child brain: a genetic crossover of both parents, then mutated.
-        const g = NN.crossover(a.brain.toGenome(), mate.brain.toGenome());
-        NN.mutate(g, cfg.mutationRate, cfg.mutationAmount);
-        const brain = new NN.NeuralNet(cfg.layersFor(a.type)).fromGenome(g);
-
-        // Child spawns between the parents, nudged clear of rocks and bogs.
-        let cx = this.clampX((a.x + mate.x) / 2 + (Math.random() - 0.5) * 16);
-        let cy = this.clampY((a.y + mate.y) / 2 + (Math.random() - 0.5) * 16);
-        if (this._inRock(cx, cy, 6) || this._inHazard(cx, cy)) {
-          const s = this._freeSpot(6);
-          cx = s.x; cy = s.y;
-        }
-        const child = new Agent(a.type, cx, cy, brain);
+        // The young one's brain: neurons drawn from both parents and mutated, or,
+        // with two-parent inheritance off, a mutated copy of one parent's.
+        const layers = cfg.layersFor(a.type), share = cfg.inheritLearned;
+        const g = cfg.bothBrains
+          ? NN.crossover(a.brain.heritable(share), mate.brain.heritable(share), layers)
+          : (NN.random() < 0.5 ? a : mate).brain.heritable(share);
+        NN.mutate(g, cfg.mutationRate, cfg.mutationAmount, layers);
 
         // Both parents pool a slice of energy; the child gets the taxed sum,
         // clamped to a healthy belly — nobody is born gorged into paralysis.
@@ -794,22 +921,51 @@
         const giveB = mate.energy * 0.4;
         a.energy -= giveA;
         mate.energy -= giveB;
-        child.energy = Math.min((giveA + giveB) * (1 - cfg.reproTax), cfg.fullEnergy);
-
+        // Breeding is not a loss to learn from: forgive the energy handed over.
+        a.prevEnergy -= giveA; mate.prevEnergy -= giveB;
         // Blend the two lineage hues (circular mean) with a little drift.
-        child.hue = blendHue(a.hue, mate.hue) + NN.randn() * 4;
-        child.hue = ((child.hue % 360) + 360) % 360;
+        const hue = blendHue(a.hue, mate.hue) + NN.randn() * 4;
+        const young = {
+          steps: cfg.gestation, genome: g, hue: ((hue % 360) + 360) % 360,
+          energy: Math.min((giveA + giveB) * (1 - cfg.reproTax), cfg.fullEnergy),
+          generation: Math.max(a.generation, mate.generation) + 1,
+        };
+        // The female carries it; without sexes, whichever started the pairing.
+        const mother = cfg.sexes && mate.sex === 'f' ? mate : a;
+        if (cfg.pregnancy) mother.unborn = young;
+        else newborns.push(this._bear(mother, young, (a.x + mate.x) / 2, (a.y + mate.y) / 2));
 
         a.cooldown = mate.cooldown = isPrey ? cfg.reproCooldown : cfg.predReproCooldown;
         a.offspring++; mate.offspring++;
         a.fitness += 2; mate.fitness += 2;
         paired.add(a); paired.add(mate);
-
-        newborns.push(child);
-        this.births++;
       }
 
+      for (let i = 0; i < this.agents.length; i++) {
+        const a = this.agents[i];
+        if (!a.unborn || !a.alive) continue;
+        if (cfg.pregnancy && --a.unborn.steps > 0) continue;
+        newborns.push(this._bear(a, a.unborn, a.x, a.y));
+        a.unborn = null;
+      }
       for (let k = 0; k < newborns.length; k++) this.agents.push(newborns[k]);
+    }
+
+    // Bring a young animal into the world near (x, y).
+    _bear(mother, young, x, y) {
+      let cx = this.clampX(x + (NN.random() - 0.5) * 16), cy = this.clampY(y + (NN.random() - 0.5) * 16);
+      if (this._inRock(cx, cy, 6) || this._inHazard(cx, cy)) {
+        // Nudge clear of terrain, keeping the young one with its mother.
+        cx = mother.x; cy = mother.y;
+      }
+      const brain = new NN.NeuralNet(this.cfg.layersFor(mother.type)).fromGenome(young.genome);
+      const child = new Agent(mother.type, cx, cy, brain, this.cfg);
+      child.energy = child.prevEnergy = young.energy;
+      child.hue = young.hue;
+      child.generation = young.generation;
+      child.water = Math.max(0.5, mother.water);
+      this.births++;
+      return child;
     }
 
     // Food propagation + regrowth. Living plants age; a ripe one occasionally
@@ -820,18 +976,21 @@
     // caps, this regrowth rate IS the ecosystem's carrying capacity.
     replenishFood() {
       const cfg = this.cfg;
+      const season = this.season();
       let empty = 0;
       for (let f = 0; f < this.food.length; f++) {
         const food = this.food[f];
         if (!food.active) { empty++; continue; }
         food.age++;
-        if (food.age >= cfg.foodMatureAge && Math.random() < cfg.foodSpreadChance) {
+        food.life = (food.life || 0) + 1;
+        if (food.life > cfg.foodLifespan && NN.random() < 0.01) { food.active = false; continue; } // withers
+        if (food.age >= cfg.foodMatureAge && NN.random() < cfg.foodSpreadChance * season) {
           if (this._seedNear(food.x, food.y)) food.age = 0; // rest after seeding
         }
       }
       // The more food has been eaten, the faster it grows back.
-      let seeds = empty * cfg.foodRegrow;
-      let n = Math.floor(seeds) + (Math.random() < (seeds - Math.floor(seeds)) ? 1 : 0);
+      let seeds = empty * cfg.foodRegrow * season;
+      let n = Math.floor(seeds) + (NN.random() < (seeds - Math.floor(seeds)) ? 1 : 0);
       while (n-- > 0) {
         const slot = this._freeFoodSlot();
         if (slot < 0) break;
@@ -841,16 +1000,24 @@
 
     // Drop a new plant near (x,y) into an empty food slot, avoiding rocks.
     // Returns true if one took root.
+    // Plants choke each other: no seeding into already crowded ground, or one
+    // ungrazed clump would hoard every plant site while animals starved.
     _seedNear(x, y) {
-      const cfg = this.cfg;
+      const cfg = this.cfg, r2 = cfg.foodCrowdRadius * cfg.foodCrowdRadius;
+      let near = 0;
+      this.foodGrid.forEach(x, y, cfg.foodCrowdRadius, (f) => {
+        const dx = f.x - x, dy = f.y - y;
+        if (f.active && dx * dx + dy * dy < r2) near++;
+      });
+      if (near > cfg.foodCrowdMax) return false;
       const slot = this._freeFoodSlot();
       if (slot < 0) return false;
       for (let t = 0; t < 6; t++) {
-        const ang = Math.random() * TWO_PI;
-        const dist = cfg.foodSpreadMin + Math.random() * (cfg.foodSpreadDist - cfg.foodSpreadMin);
+        const ang = NN.random() * TWO_PI;
+        const dist = cfg.foodSpreadMin + NN.random() * (cfg.foodSpreadDist - cfg.foodSpreadMin);
         const x2 = this.clampX(x + Math.cos(ang) * dist);
         const y2 = this.clampY(y + Math.sin(ang) * dist);
-        if (this._inRock(x2, y2, 3)) continue;
+        if (this._inRock(x2, y2, 3) || NN.random() > 0.35 + this._soilAt(x2, y2)) continue;
         this.food[slot] = { x: x2, y: y2, active: true, radius: 3, age: 0 };
         return true;
       }
@@ -871,6 +1038,7 @@
         const a = this.agents[i];
         if (a.alive) { keep.push(a); continue; }
         this.deaths++;
+        this._enshrine(a);
         this.corpses.push({
           x: a.x, y: a.y, heading: a.heading, radius: a.radius, type: a.type,
           eaten: a.wasEaten, ttl: this.cfg.corpseTtl, max: this.cfg.corpseTtl,
@@ -897,10 +1065,20 @@
       const prey = this.countAlive('prey');
       const pred = this.countAlive('predator');
       if (this.steps > 0) {
-        if (prey === 0 && this.extinct.prey == null) this.extinct.prey = this.steps;
-        if (pred === 0 && this.extinct.predator == null) this.extinct.predator = this.steps;
+        for (const [type, n] of [['prey', prey], ['predator', pred]]) {
+          if (n > 0) this.extinct[type] = null;             // wanderers brought it back
+          else if (this.extinct[type] == null) { this.extinct[type] = this.steps; this.extinctions[type]++; }
+        }
       }
-      this.history.push({ t: this.steps, prey, pred, food: this.countFood() });
+      // Skill since the last sample, per animal per 1,000 steps of its life.
+      const W = this.window;
+      const hunt = W.predSteps > 0 ? (1000 * W.kills) / W.predSteps : 0;
+      const forage = W.preySteps > 0 ? (1000 * W.forage) / W.preySteps : 0;
+      let gen = 0;
+      for (const a of this.agents) gen += a.generation;
+      gen = this.agents.length ? gen / this.agents.length : 0;
+      this.history.push({ t: this.steps, prey, pred, food: this.countFood(), hunt, forage, gen });
+      W.kills = W.forage = W.predSteps = W.preySteps = 0;
       if (this.history.length > 360) {
         const kept = [];
         for (let i = 0; i < this.history.length; i += 2) kept.push(this.history[i]);
@@ -911,35 +1089,136 @@
 
     // ---- seeding modes (used by the viewer's buttons) ---------------------
 
-    // Start over with fresh random brains.
-    reset() {
-      this.initPreyBrains = this.initPredBrains = null;
-      this.initPreyHues = this.initPredHues = null;
-      this.mode = 'scratch';
-      this.spawnInitial();
-    }
-
-    // Seed the initial population from a pre-trained snapshot, then let it live
-    // and evolve continuously from there. Refuses (returns false) rather than
-    // throwing if the snapshot is missing, empty, or built for a different
-    // network architecture.
-    loadPretrained(data) {
-      const expectPred = NN.genomeLength(this.cfg.layersFor('predator'));
-      const expectPrey = NN.genomeLength(this.cfg.layersFor('prey'));
-      const valid = (arr, expected) =>
-        Array.isArray(arr) && arr.length > 0 &&
-        arr.every((g) => Array.isArray(g) && g.length === expected);
-      if (!data || !valid(data.predBrains, expectPred) || !valid(data.preyBrains, expectPrey)) {
-        console.warn('Pretrained snapshot missing or built for a different architecture; ignoring.');
-        return false;
+    // Start over, seeded from genomes ({ predator, prey }) or random brains.
+    // Refuses (returns false) if the genomes are for a different network.
+    begin(brains) {
+      if (brains) {
+        for (const type of ['predator', 'prey']) {
+          const len = NN.genomeLength(this.cfg.layersFor(type));
+          const list = brains[type];
+          if (!list || !list.length) return false;
+          const fitted = list.map((g) => NN.adapt(g, this.cfg.layersFor(type)));
+          if (fitted.some((g) => !g || g.length !== len)) return false;
+          brains = Object.assign({}, brains, { [type]: fitted });
+        }
       }
-      this.initPredBrains = data.predBrains.map((g) => g.slice());
-      this.initPreyBrains = data.preyBrains.map((g) => g.slice());
-      this.initPredHues = data.predHues ? data.predHues.slice() : null;
-      this.initPreyHues = data.preyHues ? data.preyHues.slice() : null;
-      this.mode = 'trained';
+      this.init = brains || null;
+      this.mode = brains ? 'trained' : 'scratch';
       this.spawnInitial();
       return true;
+    }
+
+    loadPretrained(data) {
+      if (!data || !data.predator || !data.prey) return false;
+      return this.begin({ predator: data.predator.map(NN.decode), prey: data.prey.map(NN.decode) });
+    }
+
+    // Genomes worth passing to a new world: the living, then the hall of fame.
+    champions() {
+      const out = { predator: [], prey: [] };
+      for (const type of ['predator', 'prey']) {
+        const living = this.agents.filter((a) => a.alive && a.type === type);
+        living.sort((a, b) => b.fitness - a.fitness);
+        const hall = this.hall[type].slice().sort((a, b) => b.score - a.score);
+        out[type] = living.slice(0, 40).map((a) => a.brain.heritable(this.cfg.inheritLearned))
+          .concat(hall.map((r) => r.genome));
+        if (!out[type].length) out[type] = this.founders[type].map((f) => f.genome);
+      }
+      return out;
+    }
+
+    // Change the rules of a running world.
+    setRules(values) {
+      Rules.apply(this.cfg, values);
+      if (!this.hazards.length) this.cfg.thirst = false; // nowhere to drink
+      for (const a of this.agents) {
+        a.embody(this.cfg);
+        // The eye's shape is cached per animal; rebuild it at the new range.
+        a.sensors = null;
+      }
+      // More or fewer plant sites: grow or shrink the list, living plants first.
+      const n = this.cfg.numFood;
+      if (this.food.length > n) {
+        this.food.sort((a, b) => b.active - a.active);
+        this.food.length = n;
+      }
+      while (this.food.length < n) this.food.push({ x: 0, y: 0, active: false, radius: 3, age: 0 });
+    }
+
+    // ---- saving ------------------------------------------------------------
+
+    // Everything needed to resume exactly where the world stopped. Typed arrays
+    // stay typed arrays (IndexedDB stores them natively).
+    serialize() {
+      const brainOf = (b) => ({
+        w: b.w.slice(), birth: b.birth.slice(), h2: b.activations[2].slice(),
+        trace: b.trace ? b.trace.slice() : null,
+        age: b.age, value: b.value, primed: b.primed, plasticity: b.plasticity,
+      });
+      const agent = (a) => {
+        const o = { brain: brainOf(a.brain), lastOutput: a.lastOutput.slice(),
+          unborn: a.unborn && Object.assign({}, a.unborn) };
+        for (const k of AGENT_FIELDS) o[k] = a[k];
+        return o;
+      };
+      return {
+        format: FORMAT, rng: NN.getSeed(), nextId: Agent._next,
+        steps: this.steps, births: this.births, deaths: this.deaths,
+        totalKills: this.totalKills, totalForage: this.totalForage,
+        mode: this.mode, immigrationOn: this.immigrationOn, learningOn: this.learningOn,
+        sampleEvery: this.sampleEvery, window: Object.assign({}, this.window),
+        extinct: Object.assign({}, this.extinct), extinctions: Object.assign({}, this.extinctions),
+        history: this.history.map((h) => Object.assign({}, h)),
+        landSeed: this.landSeed,
+        rocks: this.rocks.map((r) => Object.assign({}, r)),
+        hazards: this.hazards.map((h) => Object.assign({}, h)),
+        food: this.food.map((f) => Object.assign({}, f)),
+        hall: cloneStock(this.hall), founders: cloneStock(this.founders),
+        agents: this.agents.filter((a) => a.alive).map(agent),
+      };
+    }
+
+    // Restore a serialize() result. Throws if it doesn't fit this version.
+    restore(d) {
+      if (d && d.format === 2) d = fromFormat2(d);
+      if (d && d.format === 3) d = fromFormat3(d, this.cfg);
+      if (!d || d.format !== FORMAT) throw new Error('This world was saved by a different version of the simulator.');
+      for (const a of d.agents) {
+        if (a.brain.w.length !== NN.genomeLength(this.cfg.layersFor(a.type))) {
+          throw new Error('This world\'s brains have a different shape from this version of the simulator.');
+        }
+      }
+      for (const k of ['steps', 'births', 'deaths', 'totalKills', 'totalForage', 'mode',
+        'immigrationOn', 'learningOn', 'sampleEvery']) this[k] = d[k];
+      this.window = Object.assign({}, d.window);
+      this.extinct = Object.assign({}, d.extinct);
+      this.extinctions = Object.assign({}, d.extinctions);
+      this.history = d.history.map((h) => Object.assign({}, h));
+      this.rocks = d.rocks.map((r) => Object.assign({}, r));
+      this.hazards = d.hazards.map((h) => Object.assign({}, h));
+      if (!this.hazards.length) this.cfg.thirst = false; // nowhere to drink
+      this.food = d.food.map((f) => Object.assign({}, f));
+      this.landSeed = d.landSeed;
+      this._mapSoil();
+      this.hall = cloneStock(d.hall);
+      this.founders = cloneStock(d.founders);
+      this.corpses = []; this.fx = [];
+      this.agents = d.agents.map((s) => {
+        const b = new NN.NeuralNet(this.cfg.layersFor(s.type));
+        b.w.set(s.brain.w); b.birth.set(s.brain.birth); b.activations[2].set(s.brain.h2);
+        if (s.brain.trace) b.trace = Float32Array.from(s.brain.trace);
+        b.age = s.brain.age; b.value = s.brain.value; b.primed = s.brain.primed; b.plasticity = s.brain.plasticity;
+        const a = new Agent(s.type, s.x, s.y, b, this.cfg);
+        for (const k of AGENT_FIELDS) a[k] = s[k];
+        a.unborn = s.unborn ? Object.assign({}, s.unborn) : null;
+        a.lastOutput = s.lastOutput.slice();
+        return a;
+      });
+      this.terrainVersion = ++terrainCounter;
+      this.selected = this.getBestAlive('predator') || this.getBestAlive('prey');
+      // Last, because building the animals above consumes random numbers.
+      Agent._next = d.nextId;
+      NN.setSeed(d.rng);
     }
 
     // ---- small helpers -----------------------------------------------------

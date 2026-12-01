@@ -3,329 +3,173 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>The Clearing — a predator–prey neuroevolution study</title>
-<link rel="preconnect" href="https://fonts.googleapis.com" />
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,650&display=swap" rel="stylesheet" />
-<style>
-  :root {
-    --bg: #0b100c;
-    --panel: #131a14;
-    --panel2: #0d130e;
-    --line: #26332a;
-    --text: #dce4d6;
-    --muted: #8c9c88;
-    --pred: #e8674b;
-    --prey: #5bc9a4;
-    --food: #a6d96a;
-    --obst: #c9b98a;
-    --accent: #e9c46a;
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0;
-    background:
-      radial-gradient(1200px 700px at 80% -10%, #14201380, transparent),
-      var(--bg);
-    color: var(--text);
-    font: 14px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-    -webkit-font-smoothing: antialiased;
-  }
-
-  header {
-    padding: 20px 24px 16px;
-    border-bottom: 1px solid var(--line);
-  }
-  header .eyebrow {
-    font-size: 11px;
-    letter-spacing: .14em;
-    text-transform: uppercase;
-    color: var(--muted);
-  }
-  header h1 {
-    margin: 4px 0 6px;
-    font-family: "Fraunces", Georgia, serif;
-    font-weight: 650;
-    font-size: 28px;
-    letter-spacing: .01em;
-  }
-  header h1 .pred { color: var(--pred); }
-  header h1 .prey { color: var(--prey); }
-  header p {
-    margin: 0;
-    max-width: 76ch;
-    color: var(--muted);
-    font-size: 13px;
-  }
-  header p em { color: var(--text); font-style: normal; }
-
-  .layout {
-    display: flex;
-    gap: 18px;
-    padding: 18px;
-    align-items: flex-start;
-    flex-wrap: wrap;
-  }
-  .stage { max-width: 100%; }
-  #world {
-    width: 900px;
-    max-width: 100%;
-    height: auto;
-    display: block;
-    background: var(--panel2);
-    border: 1px solid var(--line);
-    border-radius: 12px;
-    cursor: crosshair;
-    box-shadow: 0 14px 40px rgba(0,0,0,0.5), 0 0 0 1px rgba(140,180,130,0.04);
-  }
-  .stage figcaption {
-    margin-top: 8px;
-    font-size: 12px;
-    color: var(--muted);
-  }
-  .stage figcaption strong { color: var(--text); font-weight: 600; }
-
-  .side {
-    width: 348px;
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-    flex: 0 0 348px;
-  }
-  @media (max-width: 1310px) {
-    .side { flex: 1 1 420px; width: auto; }
-  }
-  .card {
-    background: var(--panel);
-    border: 1px solid var(--line);
-    border-radius: 10px;
-    padding: 13px 15px;
-    box-shadow: 0 3px 14px rgba(0,0,0,0.28);
-  }
-  .card h2 {
-    margin: 0 0 10px;
-    font-size: 11px;
-    letter-spacing: .12em;
-    text-transform: uppercase;
-    color: var(--muted);
-    font-weight: 600;
-  }
-  .row { display: flex; align-items: center; gap: 8px; margin: 8px 0; flex-wrap: wrap; }
-  button {
-    background: #1a241b;
-    color: var(--text);
-    border: 1px solid var(--line);
-    border-radius: 7px;
-    padding: 7px 12px;
-    font-size: 13px;
-    font-family: inherit;
-    cursor: pointer;
-    transition: background .15s ease, border-color .15s ease, color .15s ease, transform .05s ease;
-  }
-  button:hover { background: #233024; border-color: #35473a; }
-  button:active { transform: translateY(1px); }
-  button:disabled { opacity: .45; cursor: not-allowed; }
-  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-  button.active {
-    border-color: var(--accent);
-    color: var(--accent);
-    box-shadow: 0 0 0 1px rgba(233,196,106,0.22);
-  }
-  input[type=range] { flex: 1; accent-color: var(--accent); }
-  label.chk { display: flex; align-items: center; gap: 7px; cursor: pointer; user-select: none; }
-  input[type=checkbox] { accent-color: var(--accent); }
-
-  .stat { display: flex; justify-content: space-between; margin: 5px 0; gap: 10px; }
-  .stat span:first-child { color: var(--muted); }
-  .stat span:last-child {
-    font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
-    font-size: 12.5px;
-    font-variant-numeric: tabular-nums;
-  }
-  .stat .pred { color: var(--pred); } .stat .prey { color: var(--prey); }
-
-  canvas.panel {
-    width: 100%;
-    display: block;
-    background: var(--panel2);
-    border: 1px solid var(--line);
-    border-radius: 6px;
-  }
-  .legend {
-    display: flex;
-    gap: 5px 13px;
-    flex-wrap: wrap;
-    margin-top: 8px;
-    font-size: 12px;
-    color: var(--muted);
-  }
-  .legend .head { color: var(--text); }
-  .dot {
-    display: inline-block;
-    width: 9px; height: 9px;
-    border-radius: 50%;
-    margin-right: 5px;
-    vertical-align: middle;
-  }
-  .selinfo { font-size: 12px; color: var(--muted); margin-top: 8px; min-height: 16px; }
-  .hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
-  .hint strong { color: var(--text); }
-
-  .guide { margin: 0; padding: 0; list-style: none; }
-  .guide li {
-    display: flex;
-    gap: 9px;
-    margin: 7px 0;
-    font-size: 12.5px;
-    color: var(--muted);
-  }
-  .guide .dot { flex: 0 0 9px; margin-top: 4px; }
-  .guide strong { color: var(--text); font-weight: 600; }
-
-  @media (prefers-reduced-motion: reduce) {
-    button { transition: none; }
-  }
-</style>
+<link rel="icon" href="data:," />
+<title>Predators and Prey</title>
+<link rel="stylesheet" href="css/tokens.css" />
+<link rel="stylesheet" href="css/app.css" />
 </head>
 <body>
-  <header>
-    <div class="eyebrow">Field study · continuous neuroevolution · nothing is scripted</div>
-    <h1>The Clearing — <span class="pred">foxes</span> &amp; <span class="prey">voles</span></h1>
-    <p>Every animal in this clearing is driven by its own neural network. The two species see the world with
-       different eyes — voles watch almost all the way around, foxes stare down a long, narrow hunter's gaze —
-       and both can <em>see the terrain</em>: boulders that block path and sight, bogs that slow and drain.
-       Each lives on its own energy, hunts or forages, and must <em>find a mate</em> to breed, handing its young
-       a blended, mutated copy of both parents' brains. And each one keeps <em>learning within its own life</em> —
-       nudging its brain toward what wins food and away from what nearly killed it. There are <em>no population caps</em> — only food,
-       terrain, and each other. The clearing is one patch of a wider wood, so a thinned species may be
-       rescued by a <em>wandering newcomer</em>; switch that off and the arena stands alone, where a
-       species that crashes <em>dies out for good</em>.</p>
-  </header>
 
-  <div class="layout">
-    <figure class="stage" style="margin:0">
-      <canvas id="world"></canvas>
-      <figcaption><strong>Click any animal</strong> to pin it and watch its vision rays, its neural network,
-        and which neurons fire in real time.</figcaption>
-    </figure>
+<main class="screen" id="worldsView" hidden>
+  <div>
+    <h1 class="title">Predators and Prey</h1>
+    <div class="notice" id="notice" role="alert" hidden></div>
+  </div>
+  <div class="chooser">
+    <section class="pane rail" aria-label="Worlds">
+      <div class="foot" style="border:0"><button id="newBtn" aria-pressed="false">New world</button></div>
+      <div class="world-list" id="worldList"></div>
+      <div class="foot">
+        <label class="button">Import from file<input id="importFile" type="file" accept=".json,application/json" style="position:absolute;width:1px;height:1px;opacity:0" /></label>
+      </div>
+    </section>
 
-    <div class="side">
-      <div class="card">
-        <h2>Controls</h2>
-        <div class="row">
-          <button id="freshBtn" class="active">▶ Watch from scratch</button>
-          <button id="trainedBtn">★ Pre-trained</button>
+    <div class="table-top"><canvas class="map" id="preview" role="img" aria-label="Map of the selected world"></canvas></div>
+
+    <form class="pane side" id="newForm" aria-label="New world">
+      <h2 class="title">New world</h2>
+      <div class="scroll">
+        <div class="block">
+          <label class="field">Name<input type="text" id="newName" maxlength="40" autocomplete="off" /></label>
+          <label class="field">Map seed<span class="row" style="flex-wrap:nowrap"><input class="grow" type="text" id="seed" autocomplete="off" spellcheck="false" maxlength="24" /><button type="button" id="rollBtn">Another</button></span></label>
+          <label class="field">Brains<select id="brains">
+            <option value="trained">Trained</option>
+            <option value="random">Random, evolve from nothing</option>
+          </select></label>
+          <label class="field">Rules<select id="preset"></select></label>
         </div>
-        <div id="modeInfo" class="hint"></div>
-        <div class="row">
-          <button id="playBtn">⏸ Pause</button>
-          <button id="ffBtn">⏭ Skip ahead</button>
+        <div class="rules" id="newRules"></div>
+      </div>
+      <div class="foot"><button class="primary" type="submit">Create world</button></div>
+    </form>
+
+    <section class="pane side" id="savedPane" aria-label="Saved world" hidden>
+      <h2 class="title" id="savedName"></h2>
+      <div class="scroll"><div class="block">
+        <dl class="facts" style="grid-template-columns:1fr" id="savedFacts"></dl>
+        <p id="savedRules"></p>
+      </div></div>
+      <div class="foot">
+        <button class="primary" id="continueBtn">Continue</button>
+        <button id="copyBtn">New world with these rules</button>
+        <button class="danger" id="deleteBtn">Delete</button>
+      </div>
+    </section>
+  </div>
+  <div class="status"></div>
+</main>
+
+<div class="screen" id="worldView" hidden>
+  <div>
+    <div class="title"><h1 class="grow" id="worldName"></h1></div>
+    <div class="bar">
+      <button id="backBtn">Worlds</button><button id="saveBtn">Save</button><button id="renameBtn">Rename</button><button id="exportBtn">Export</button>
+      <span class="sep"></span>
+      <button id="playBtn" style="min-width:64px">Pause</button>
+      <label class="row">Speed <input id="speed" type="range" min="1" max="30" value="3" style="width:110px" /><output id="speedVal" style="min-width:3ch">3×</output></label>
+      <span class="sep"></span>
+      <button id="simBtn" class="primary">Quick simulate</button>
+    </div>
+  </div>
+  <div class="desk">
+    <div class="table-top"><canvas class="map" id="world" role="img" aria-label="Live map. Click an animal to follow it."></canvas></div>
+    <div class="pane side">
+      <div class="tabs" role="tablist">
+        <button role="tab" id="tab-watch" aria-controls="panel-watch" aria-selected="true">Watch</button>
+        <button role="tab" id="tab-rules" aria-controls="panel-rules" aria-selected="false">Rules</button>
+        <button role="tab" id="tab-help" aria-controls="panel-help" aria-selected="false">Help</button>
+      </div>
+      <div class="scroll" role="tabpanel" id="panel-watch" aria-labelledby="tab-watch">
+        <div class="block">
+          <div class="row"><h2 class="grow">History</h2>
+            <select id="chartKind" aria-label="Chart shows"><option value="animals">Numbers</option><option value="skill">Catches and meals per 1,000 steps lived</option></select></div>
+          <div class="well"><canvas id="chart" style="height:150px" role="img" aria-label="Chart of the whole run"></canvas></div>
+          <dl class="facts" id="worldFacts"></dl>
         </div>
-        <div class="row">
-          <span style="color:var(--muted)">Speed</span>
-          <input id="speed" type="range" min="1" max="30" value="6" aria-label="Simulation speed" />
-          <span id="speedVal" style="width:34px; text-align:right">6×</span>
-        </div>
-        <div class="row">
-          <label class="chk"><input id="sensorsChk" type="checkbox" checked /> Show the pinned animal's vision</label>
-        </div>
-        <div class="row">
-          <label class="chk"><input id="immChk" type="checkbox" checked /> Wanderers from the forest (immigration)</label>
-        </div>
-        <div class="row">
-          <label class="chk"><input id="learnChk" type="checkbox" checked /> Lifetime learning (brains adapt as they live)</label>
-        </div>
-        <div class="row">
-          <span style="color:var(--muted)">Watch:</span>
-          <button id="watchPred">Best fox</button>
-          <button id="watchPrey">Best vole</button>
+        <div class="block" style="border-top:1px solid var(--edge-dark)">
+          <div class="row"><h2 class="grow" id="selTitle"></h2>
+            <select id="watch" aria-label="Animal to follow">
+              <option value="predator">Follow best predator</option>
+              <option value="prey">Follow best prey</option>
+              <option value="manual" hidden>Picked on map</option>
+            </select></div>
+          <div class="well"><canvas id="net" style="height:400px" role="img" aria-label="Neural network of the followed animal"></canvas></div>
+          <p class="small quiet"><span><i class="mark excite"></i>excited / positive link</span> &nbsp; <span><i class="mark inhibit"></i>inhibited / negative link</span></p>
+          <dl class="facts" id="selFacts"></dl>
+          <label class="check"><input id="sensorsChk" type="checkbox" checked />Show what it sees</label>
         </div>
       </div>
-
-      <div class="card">
-        <h2>Live stats</h2>
-        <div class="stat"><span>Time (steps)</span><span id="timeVal">0</span></div>
-        <div class="stat"><span class="pred">Foxes (predators)</span><span id="predVal">–</span></div>
-        <div class="stat"><span class="prey">Voles (prey)</span><span id="preyVal">–</span></div>
-        <div class="stat"><span style="color:var(--food)">Berry plants</span><span id="foodVal">–</span></div>
-        <div class="stat"><span>Total births</span><span id="birthVal">0</span></div>
-        <div class="stat"><span>Total deaths</span><span id="deathVal">0</span></div>
+      <div class="scroll" role="tabpanel" id="panel-rules" aria-labelledby="tab-rules" hidden>
+        <div class="block">
+          <p>Changes take effect at once. Double-click a slider to reset it. The land and starting numbers are fixed when a world is made.</p>
+          <label class="check"><input id="learnChk" type="checkbox" />Animals learn during their lives</label>
+          <label class="check"><input id="immChk" type="checkbox" />Wanderers arrive when a species runs low</label>
+        </div>
+        <div class="rules" id="liveRules"></div>
       </div>
-
-      <div class="card">
-        <h2>Pinned brain — live</h2>
-        <canvas id="net" class="panel" height="380"></canvas>
-        <div class="selinfo" id="selInfo">—</div>
-        <div class="legend">
-          <span class="head">Neurons:</span>
-          <span><span class="dot" style="background:#ffe04a"></span>firing +</span>
-          <span><span class="dot" style="background:#4a96ff"></span>firing −</span>
-          <span><span class="dot" style="background:#5aaaff"></span>+ weight</span>
-          <span><span class="dot" style="background:#ff6e6e"></span>− weight</span>
-        </div>
-        <div class="legend">
-          <span class="head">Eyes:</span>
-          <span><span class="dot" style="background:var(--pred)"></span>sees fox</span>
-          <span><span class="dot" style="background:var(--prey)"></span>sees vole</span>
-          <span><span class="dot" style="background:var(--food)"></span>sees food</span>
-          <span><span class="dot" style="background:var(--obst)"></span>sees obstacle</span>
-        </div>
-        <div class="legend">
-          <span class="head">Body:</span>
-          <span><span class="dot" style="background:#e2953f"></span>hunger</span>
-          <span><span class="dot" style="background:#d9c04a"></span>fullness</span>
-          <span><span class="dot" style="background:#7f9bd6"></span>own speed</span>
-          <span><span class="dot" style="background:#6fae6f"></span>in a bog</span>
-          <span><span class="dot" style="background:#e8674b"></span>threat near</span>
-        </div>
-      </div>
-
-      <div class="card">
-        <h2>Population — whole run</h2>
-        <canvas id="chart" class="panel" height="170"></canvas>
-        <div class="legend">
-          <span><span class="dot" style="background:var(--pred)"></span>foxes</span>
-          <span><span class="dot" style="background:var(--prey)"></span>voles</span>
-          <span><span class="dot" style="background:var(--food)"></span>food</span>
-          <span><span class="dot" style="background:#8c9c88"></span>☠ extinction</span>
-        </div>
-      </div>
-
-      <div class="card">
-        <h2>Field guide</h2>
-        <ul class="guide">
-          <li><span class="dot" style="background:var(--pred)"></span>
-            <span><strong>Foxes</strong> hunt voles. A hungry fox is lean and slow; a sated one stops hunting —
-            the refuge that keeps the ecosystem from collapsing.</span></li>
-          <li><span class="dot" style="background:var(--prey)"></span>
-            <span><strong>Voles</strong> graze on berries and watch nearly all the way around, though not far.</span></li>
-          <li><span class="dot" style="background:var(--food)"></span>
-            <span><strong>Berry plants</strong> ripen, seed new plants beside them, and regrow where grazed bare.</span></li>
-          <li><span class="dot" style="background:var(--obst)"></span>
-            <span><strong>Boulders</strong> block movement and line of sight — cover for the hunted.</span></li>
-          <li><span class="dot" style="background:#6fae6f"></span>
-            <span><strong>Bogs</strong> slow waders to half speed and bleed their energy.</span></li>
-          <li><span class="dot" style="background:var(--accent)"></span>
-            <span><strong>Breeding</strong> takes two mature, well-fed adults meeting in space. Their child inherits a
-            crossed-over, mutated brain — and gorging past the lethal line kills, so gluttony is its own predator.</span></li>
-          <li><span class="dot" style="background:var(--prey)"></span>
-            <span><strong>Wanderers</strong> occasionally arrive from the surrounding forest to refill a thinned
-            species — the rescue effect that keeps the clearing alive. Turn it off to watch an isolated arena.</span></li>
-          <li><span class="dot" style="background:var(--accent)"></span>
-            <span><strong>Learning</strong> happens within a single life, not just across generations: each animal
-            nudges its own brain toward what earns it food and away from danger. Pin one and watch the network
-            rewire — the <em>adapted</em> figure is how far it has drifted from its inborn instinct.</span></li>
+      <div class="scroll" role="tabpanel" id="panel-help" aria-labelledby="tab-help" hidden>
+        <ul class="block notes">
+          <li>Every animal runs its own neural network. Nothing is scripted. Click one on the map to follow it.</li>
+          <li><b>Foxes</b> see far ahead and run fast. After a catch they must eat before hunting again.</li>
+          <li><b>Hares</b> see almost all around and turn tightly. A hare tucked in the dark fringe against a rock can't be caught.</li>
+          <li>Rock blocks sight. Marsh halves speed and drains energy.</li>
+          <li>Plants grow best on low, damp ground and beside marsh. Ones with berries are ripe and will spread.</li>
+          <li>Two well-fed adults of opposite sex that meet have a young one. Each of its neurons comes from one parent or the other, slightly mutated. Males have a dark saddle.</li>
+          <li>Animals get thirsty and drink at the edge of marsh. Starving and obese ones are slow, and gorging kills.</li>
+          <li>Most of this can be switched off under Realism in the Rules tab.</li>
+          <li>Wanderers descend from the most successful animals this world has had.</li>
+          <li>There is no population limit. Food, crowding and hunting set the numbers.</li>
+          <li>Space pauses and plays.</li>
         </ul>
       </div>
     </div>
   </div>
+  <div class="status"><span id="clock"></span><span id="counts"></span><span class="grow"></span><span id="saveState" role="status"></span></div>
+</div>
 
-  <!-- load order matters: each file attaches to window, no bundler needed -->
-  <script src="js/nn.js"></script>
-  <script src="js/agent.js"></script>
-  <script src="js/world.js"></script>
-  <script src="js/viz.js"></script>
-  <script src="js/pretrained.js"></script>
-  <script src="js/main.js"></script>
+<dialog id="simDialog" aria-labelledby="simTitle">
+  <form id="simForm">
+    <h2 class="title" id="simTitle">Quick simulate</h2>
+    <div class="body">
+      <fieldset>
+        <legend>What to run</legend>
+        <label class="check"><input type="radio" name="kind" value="ahead" checked /><span>This world, ahead in time<br /><span class="quiet small">Runs at full speed without drawing. The world carries on from wherever it ends up.</span></span></label>
+        <label class="check" style="margin-top:6px"><input type="radio" name="kind" value="games" /><span>Training games<br /><span class="quiet small">Short hunts between this world's best brains. The best of each round breed. This world stays as it is, and you can start a new one with the result.</span></span></label>
+      </fieldset>
+      <label class="field"><span id="amountLabel">Steps</span><span class="row">
+        <select id="amount"></select>
+        <input id="custom" type="number" min="1" step="1" style="width:11ch" aria-label="Amount" hidden /></span></label>
+      <div class="row ends"><button class="primary" type="submit">Simulate</button><button type="button" id="simCancel">Cancel</button></div>
+    </div>
+  </form>
+  <section id="simRun" hidden>
+    <h2 class="title" id="runTitle"></h2>
+    <div class="body">
+      <progress id="runBar" max="1" value="0" aria-label="Progress"></progress>
+      <p id="runText"></p>
+      <div class="well"><canvas id="runChart" style="height:150px" role="img" aria-label="Progress chart"></canvas></div>
+      <div class="row ends"><button type="button" id="runStop">Stop here</button></div>
+    </div>
+  </section>
+  <section id="simDone" hidden>
+    <h2 class="title" id="doneTitle" tabindex="-1"></h2>
+    <div class="body">
+      <table id="doneTable"><thead id="doneHead"></thead><tbody id="doneBody"></tbody></table>
+      <p id="doneNote"></p>
+      <div class="row ends"><button type="button" class="primary" id="doneNew" hidden>New world with these brains</button><button type="button" id="doneClose">Close</button></div>
+    </div>
+  </section>
+</dialog>
+
+<script src="js/nn.js"></script>
+<script src="js/agent.js"></script>
+<script src="js/terrain.js"></script>
+<script src="js/rules.js"></script>
+<script src="js/world.js"></script>
+<script src="js/trainer.js"></script>
+<script src="js/viz.js"></script>
+<script src="js/store.js"></script>
+<script src="js/pretrained.js"></script>
+<script src="js/main.js"></script>
 </body>
 </html>

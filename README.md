@@ -1,64 +1,90 @@
-# The Clearing — a predator–prey neuroevolution study
+# Predators and Prey
 
-A zero-dependency browser simulation of a living clearing where **foxes** hunt
-**voles**, every animal is driven by its own neural network, and nothing is
-scripted. Open `index.html` and watch.
+A zero-dependency browser simulation of foxes and hares in which every animal
+runs its own small neural network and nothing is scripted. Open `index.html`.
 
-Each animal senses its surroundings, feeds the readings through a little
-feed-forward brain, and acts. Brains change on **two timescales**:
+## Worlds
 
-- **Evolution across lives** — breeding is sexual: two mature, well-fed adults
-  that meet pool their energy into a child whose brain is a genetic crossover of
-  both parents', then mutated. Animals that survive and breed pass on their brains.
-- **Learning within a life** — every animal also adapts its *own* brain as it
-  goes, by reward-modulated policy-gradient learning (energy gained, danger
-  avoided). Pin an animal and watch its network rewire in real time; the
-  *adapted* figure shows how far it has drifted from its inborn instinct.
+The first screen lists your saved worlds. **Continue** one exactly where it
+stopped, or make a **new world**: pick a map seed, whether brains start trained,
+random or taken from another of your worlds, and tune the rules. Worlds autosave
+in this browser (IndexedDB). Use Export and Import to move one between browsers.
 
-## What's in the clearing
+**Quick simulate** runs without drawing anything, in two ways:
 
-- **Foxes & voles** with different eyes (voles watch nearly all the way around;
-  foxes have a long, narrow hunter's gaze) and different networks. Predators are
-  faster in a straight line; prey are more agile — a chase is not a guaranteed kill.
-- **Terrain the animals can see:** boulders block movement and line of sight (and
-  are true refuges — a fox can't dig a vole out of cover), bogs slow and drain.
-- **Berry plants** that ripen, spread, and regrow where grazed bare.
-- **No population caps.** Carrying capacity is emergent — food limits prey, prey
-  limit predators, crowding limits breeding. Wide predator/prey oscillations are
-  rescued from total collapse by occasional **wanderers** from the wider forest
-  (toggle it off for an isolated arena where a crashed species dies out for good).
+- *This world, ahead in time* runs the open world as fast as the computer allows.
+- *Training games* plays rounds of short hunts between the world's best brains
+  and breeds the winners. The open world is untouched, and the result can seed a
+  new one.
 
-## Running it
+## Rules
 
-Just open `index.html` in a browser — no build step, no dependencies. To avoid
-`file://` quirks you can serve it instead:
+Every world has its own rules, set when it is made and adjustable later in the
+Rules tab: starvation, reproduction, speed, eyesight, crowding, plant growth,
+mutation, learning, lifespan and so on. Presets are starting points.
 
-```
-python -m http.server 8848
-# then open http://localhost:8848
-```
+Realism is a set of switches:
 
-Controls: watch from scratch or seed a pre-trained population, pause / skip
-ahead, change speed, pin any animal to inspect its brain, and toggle vision
-rays, immigration, and lifetime learning.
+| Switch | When on | Default |
+|---|---|---|
+| Two sexes | breeding takes one male and one female | on |
+| Young inherit both parents' brains | each neuron comes from one parent or the other (off: a copy of one) | on |
+| Starvation and obesity | thin and overfed animals slow down, gorging kills | on |
+| Thirst | animals must find water and drink | on |
+| Old age | animals die when their time is up | on |
+| Pregnancy | females carry their young, and are slower | off |
+| Stamina | sprinting tires animals out | off |
+| Day and night | darkness shortens sight, more for prey | off |
+| Seasons | plants flourish in summer, barely grow in winter | off |
+
+## How the brains work
+
+Each brain is a recurrent network: 50 senses, two hidden layers, then steering
+and speed. The second hidden layer hears its own last state, a short-term memory.
+Senses cover seven vision sectors, body state, and the exact bearing and
+closeness of the best meal, nearest threat, water and a possible mate.
+
+They change on two timescales:
+
+- **Across lives.** Crossover moves whole neurons, so circuits that work together
+  survive. Every genome carries its own mutation size and learning speed, which
+  evolve too. Each world keeps a hall of fame, and wanderers are bred from it.
+- **Within a life.** An actor-critic with eligibility traces. A critic predicts
+  how things will go, and surprises adjust the weights behind recent actions. A
+  weak spring toward the inborn brain prevents drift. Young inherit a tunable
+  share of what their parents learned.
+
+## The land
+
+Height comes first. Marsh gathers in hollows and creeps along valleys, rock
+breaks through on high ground along a shared grain, and soil is richest low down
+and near water. A seed always makes the same land.
 
 ## Project layout
 
 | File | Role |
 |------|------|
-| `index.html` | page, layout, styling |
-| `js/nn.js` | neural network + evolution (crossover/mutation) + lifetime learning |
-| `js/agent.js` | the `Agent` class and all tuning constants (`CONFIG`) |
-| `js/world.js` | the simulation — sensing, movement, eating, breeding, terrain, immigration |
-| `js/viz.js` | all rendering (world, brain panel, population chart) |
-| `js/main.js` | glue: animation loop and controls |
-| `js/pretrained.js` | a headlessly-evolved population, auto-generated |
+| `css/tokens.css` | design tokens: every colour, size and font, also read by the canvases |
+| `css/app.css` | layout and components, using tokens only |
+| `js/nn.js` | network, learning, crossover and mutation, seeded randomness |
+| `js/agent.js` | the `Agent` class and default constants (`CONFIG`) |
+| `js/terrain.js` | land generation |
+| `js/rules.js` | tunable rules, realism switches and presets |
+| `js/world.js` | the simulation, and saving and restoring it |
+| `js/trainer.js` | training games |
+| `js/viz.js` | all drawing |
+| `js/store.js` | saved worlds |
+| `js/main.js` | screens and controls |
+| `js/pretrained.js` | trained brains, generated |
 
-`_train.js`, `_probe.js`, and `_sweep.js` are headless Node tools (no runtime
-dependency) for regenerating `js/pretrained.js` and checking the ecology. Regenerate
-the brains after any change to the network shape or a big balance shift:
+Node tools, no dependencies:
 
 ```
-node _train.js                    # evolve robust priors, write js/pretrained.js
-MODE=trained node _probe.js       # sanity-check coexistence
+node _test.js      # checks
+node _train.js     # evolve js/pretrained.js on every core (RESUME=1 to continue)
+node _probe.js     # ecology health and skill over many worlds
 ```
+
+Adding a sense: append it to the end of the input in `World.sense`, raise
+`extraInputs`, bump the save `FORMAT` with a migration, and retrain with
+`RESUME=1`. `NN.adapt` widens existing brains so old worlds still open.

@@ -52,7 +52,7 @@
     baseCostPred: 0.0011,
     moveCostPred: 0.0016,
     foodEnergy: 0.35,
-    preyEnergyOnKill: 0.46, // enough that an occasional catch sustains a hunter, but
+    preyEnergyOnKill: 0.7, // enough that an occasional catch sustains a hunter, but
                             // low enough that predators can't wipe the prey out
 
     // Body condition. Energy doubles as "fullness": an agent's belly runs from
@@ -75,6 +75,8 @@
     immobileEnergy: 3.2,    // gorged to a standstill
     lethalEnergy: 4.6,      // ate itself to death — a wide margin above "immobile",
                             //   so dying this way takes real gluttony, not a meal
+    handlingSteps: 160,      // a predator busy eating can't catch anything else — this
+                            //   stops one pack from emptying the map in seconds
     digestSteps: 20,        // a fresh meal slows you while you digest it
     digestSlow: 0.6,        // speed multiplier during digestion
     bodySizeMin: 0.55,      // radius multiplier when skinny (starving)
@@ -92,7 +94,7 @@
     reproMinAge: 40,        // a newborn must mature this many steps before breeding
     reproCooldown: 45,      // steps a prey parent recharges between births — prey
                             //   breed briskly to stay ahead of predation
-    predReproCooldown: 110, // predators breed slowly — few, long-lived hunters
+    predReproCooldown: 300, // predators breed slowly — few, long-lived hunters
     reproTax: 0.12,         // fraction of pooled energy burned as reproduction overhead
     matingRadius: 120,      // prey partners must nearly meet to pair
     predMatingRadius: 240,  // predators range over a whole hunting territory, so two
@@ -106,24 +108,22 @@
     // oscillation — and it is a soft ceiling, not a wall, so a species can still
     // spike well past its comfortable density when conditions are rich.
     preyCrowdRadius: 110,   // prey "feel" rivals only nearby — a local grazing patch
-    preyCrowdComfort: 4,    // prey breed freely below this many neighbours…
-    preyCrowdSpan: 6,       //   …and not at all once neighbours exceed comfort+span.
+    preyCrowdComfort: 2,    // prey breed freely below this many neighbours…
+    preyCrowdSpan: 4,       //   …and not at all once neighbours exceed comfort+span.
                             //   Kept tight so prey settle WELL below what the food can
                             //   feed — otherwise a birth pulse strips the food and the
                             //   whole cohort starves at once
     predCrowdRadius: 270,   // predators are territorial: they feel rivals across a
                             //   wide range, so their numbers self-limit regionally
                             //   long before they can overhunt the prey to collapse
-    predCrowdComfort: 2,
-    predCrowdSpan: 5,
+    predCrowdComfort: 1,
+    predCrowdSpan: 3,
 
     // Terrain. Rocks are solid: they block movement AND line of sight — you can
     // neither path nor see through one. Bogs (hazard pools) slow anything inside
     // them and steadily bleed its energy. A scatter of rocks also gives prey
     // line-of-sight refuges, which helps damp the predator/prey oscillation.
     numRocks: 9,
-    rockMinR: 24,
-    rockMaxR: 46,
     coverPad: 13,          // prey pressed within this margin of a boulder are "in
                            //   cover" — a fox can't dig them out, so rocks are true
                            //   refuges. This is the ecosystem's key stabiliser: a
@@ -132,8 +132,6 @@
                            //   to zero — and it gives the obstacle sense real meaning,
                            //   since fleeing toward cover is now a survival skill
     numHazards: 3,
-    hazardMinR: 40,
-    hazardMaxR: 72,
     hazardSlow: 0.5,       // speed multiplier while wading through a bog
     hazardDrain: 0.004,    // extra energy lost per step in a bog
 
@@ -143,6 +141,9 @@
     // grazed away) lets a wiped-out patch bounce back — this is what keeps the
     // prey/food loop from overshooting into a total crash.
     foodMatureAge: 90,     // steps before a plant is ripe enough to spread
+    foodCrowdRadius: 40,   // a plant with more than foodCrowdMax others this near
+    foodCrowdMax: 3,       //   doesn't spread
+    foodLifespan: 700,     // steps before an ungrazed plant starts to wither
     foodSpreadChance: 0.06,// per-step chance a ripe plant seeds a neighbour
     foodSpreadMin: 10,     // a seedling lands at least this far from its parent…
     foodSpreadDist: 34,    // …and at most this far
@@ -166,42 +167,68 @@
     preyImmigrateChance: 0.55, // per-interval chance of a prey arrival when below the line
     predImmigrateChance: 0.45, //   a thinned fox pack so the clearing keeps its hunters
 
-    // Lifetime learning (reward-modulated Hebbian plasticity). On top of
-    // evolution, every animal adapts its own brain as it lives: a reward signal
-    // — mostly the energy it just gained or lost, plus a danger penalty that
-    // teaches prey to value NOT being near a predator — nudges the connections
-    // that were just firing. Evolution supplies the instinct; learning tunes it
-    // to the individual. Learned weights are inherited (a well-adapted parent
-    // passes on what it worked out), so instinct and experience compound.
+    // Lifetime learning (actor-critic, see NN.learn). On top of evolution, every
+    // animal adapts its own brain as it lives. Reward is the energy it gained
+    // or lost, plus shaping for closing on a meal and, for prey, for keeping
+    // away from predators.
     learningOn: true,
-    learnExplore: 0.09,   // std-dev of a JUVENILE's exploration jitter per neuron
-    learnExploreAnneal: 500, // steps over which exploration decays as it matures…
-    learnExploreFloor: 0.12, //   …down to this fraction (a little lifelong curiosity)
-    learnRate: 0.05,      // step size of each policy-gradient weight nudge
-    learnTrace: 0.9,      // eligibility-trace decay — how far credit reaches back
-    learnBaseline: 0.02,  // how fast the reward baseline tracks — only surprises learn
-    // Reward shaping (dense per-step signal on top of the sparse energy reward):
-    // closing on what you eat is good, and for prey, closing on a predator is
-    // bad. This is what the traces spread over the whole approach.
-    learnApproach: 0.6,   // reward per unit increase in "food/prey in sight" (nearer)
-    learnDanger: 0.5,     // prey penalty per unit increase in "predator is near"
+    learnExplore: 0.1,       // a juvenile's exploration jitter on each output…
+    learnExploreAnneal: 500, // …which decays over this many steps…
+    learnExploreFloor: 0.15, // …to this fraction
+    learnRate: 0.5,          // actor step size
+    learnCriticRate: 0.01,   // critic step size
+    learnGamma: 0.95,        // how far ahead the critic looks
+    learnTrace: 0.88,        // how far back credit reaches
+    learnAnchor: 0.0004,     // pull back toward the inborn brain, per step
+    learnApproach: 0.6,      // reward per unit increase in "meal in sight"
+    learnDanger: 0.5,        // prey penalty per unit increase in "predator near"
+    inheritLearned: 0.25,    // share of what a parent learned that its children get
+
+    // Realism. Each switch can be set per world (see rules.js).
+    sexes: true,         // breeding takes one male and one female
+    bothBrains: true,    // young mix both parents' brains; off = copy of one parent
+    bodyCondition: true, // starving and overfed animals slow down; gorging kills
+    thirst: true,        // animals must drink
+    ageing: true,        // animals die of old age
+    pregnancy: false,    // females carry their young before giving birth
+    dayNight: false,     // it gets dark, and eyes work less well
+    seasons: false,      // plants grow fast in summer and hardly in winter
+    stamina: false,      // sprinting tires animals out
+    thirstTime: 1300,    // steps from fully watered to parched
+    drinkReach: 12,      // how near water an animal must be to drink
+    drinkRate: 0.05,
+    parchedDrain: 0.006, // energy lost per step while parched
+    preyLifespan: 2600,
+    predLifespan: 4200,
+    gestation: 90,
+    dayLength: 1500,
+    yearLength: 9000,
+    sprintCost: 0.011,
+    restGain: 0.006,
+
+    // Hall of fame: the most successful animals a world has seen. Wanderers are
+    // bred from it, so a crash doesn't throw away what evolution found.
+    hallSize: 24,
+    hallFade: 0.985,         // old records fade per immigration check
 
     // Mutation applied to each child's inherited brain.
-    mutationRate: 0.10,   // chance each gene mutates
-    mutationAmount: 0.32, // std-dev of the mutation nudge
+    mutationRate: 0.08,   // chance each gene mutates
+    mutationAmount: 0.28, // std-dev of the nudge, scaled by each genome's own meta gene
 
-    // Network shapes. Inputs = visionSectors*4 vision signals + 5 body/danger
-    // senses: hunger, over-fullness, own speed, whether it's wading through a
-    // bog, and how close the nearest predator is ("seeing danger"). The two
-    // species carry different brains: prey get a slightly larger net to
-    // integrate their huge field of view; predators a leaner, focused one.
-    extraInputs: 5,
+    // Network shapes. Inputs = visionSectors*4 vision signals + 22 others:
+    // 5 body senses (hunger, over-fullness, speed, in a bog, threat near), the
+    // exact bearing and closing speed of the best meal and nearest predator
+    // (3 each), the animal's own last steering, whether it is in cover,
+    // thirst, bearing and nearness of water, darkness, tiredness, and bearing and
+    // nearness of a possible mate.
+    // Hidden layer 2 is recurrent.
+    extraInputs: 22,
     preyHidden1: 24,
     preyHidden2: 14,
     predHidden1: 20,
     predHidden2: 12,
   };
-  CONFIG.inputs = CONFIG.visionSectors * CONFIG.visionChannels + CONFIG.extraInputs; // 7*4 + 5 = 33
+  CONFIG.inputs = CONFIG.visionSectors * CONFIG.visionChannels + CONFIG.extraInputs; // 7*4 + 22 = 50
   // Outputs for both species: [steer, throttle].
   CONFIG.layersFor = function (type) {
     return type === 'predator'
@@ -210,12 +237,12 @@
   };
 
   class Agent {
-    constructor(type, x, y, brain) {
+    constructor(type, x, y, brain, cfg) {
       this.id = Agent._next++;
       this.type = type; // 'predator' | 'prey'
       this.x = x;
       this.y = y;
-      this.heading = Math.random() * TWO_PI - Math.PI;
+      this.heading = NN.random() * TWO_PI - Math.PI;
       this.speed = 0;
       this.brain = brain;
 
@@ -229,23 +256,37 @@
       this.offspring = 0; // children produced so far
       this.cooldown = 0;  // steps until it can reproduce again
       this.digest = 0;    // steps left digesting a recent meal (slows movement)
-      this.gait = Math.random() * TWO_PI; // walk-cycle phase, driven by movement
-      this.prevEnergy = this.energy; // energy at the start of the step (for the learning reward)
-      this.threat = 0;    // last-sensed "predator is near" signal (for the learning reward)
+      this.handling = 0;  // steps before a predator can catch again
+      this.gait = NN.random() * TWO_PI; // walk-cycle phase, driven by movement
+      this.generation = 0;
+      this.sex = NN.random() < 0.5 ? 'f' : 'm';
+      this.water = 1;       // 1 = fully watered, 0 = parched
+      this.stamina = 1;
+      this.span = 0.8 + NN.random() * 0.4; // this one's share of the usual lifespan
+      this.unborn = null;   // { steps, genome, hue, generation, energy } while pregnant
+      this.prevEnergy = this.energy; // energy when it last decided (for the learning reward)
+      this.threat = 0;        // last-sensed "predator is near" signal
       this.targetSense = 0;   // last-sensed "a meal is in sight" signal
-      this.prevThreat = 0;    // previous step's values, for the shaping deltas
-      this.prevTargetSense = 0;
+      this.ate = false;       // ate since it last decided
+      this.sated = false;     // was full when it last decided
 
       this.baseRadius = type === 'predator' ? 7 : 5;
       this.radius = this.baseRadius; // recomputed each step from body condition
-      this.maxSpeed = type === 'predator' ? CONFIG.maxSpeedPred : CONFIG.maxSpeedPrey;
-      this.maxTurn = type === 'predator' ? CONFIG.predMaxTurn : CONFIG.preyMaxTurn;
-      this.satiated = type === 'predator' ? CONFIG.predSatiatedEnergy : CONFIG.preySatiatedEnergy;
-      this.hue = Math.random() * 360; // lineage colour, inherited by offspring
+      this.embody(cfg || CONFIG);
+      this.hue = NN.random() * 360; // lineage colour, inherited by offspring
 
       // Populated by World.sense() each step; used by the visualiser.
       this.sensors = null;
+      this.input = new Float32Array(CONFIG.inputs);
       this.lastOutput = [0, 0];
+    }
+
+    // Take on the physical limits a world's rules set for this species.
+    embody(cfg) {
+      const pred = this.type === 'predator';
+      this.maxSpeed = pred ? cfg.maxSpeedPred : cfg.maxSpeedPrey;
+      this.maxTurn = pred ? cfg.predMaxTurn : cfg.preyMaxTurn;
+      this.satiated = pred ? cfg.predSatiatedEnergy : cfg.preySatiatedEnergy;
     }
   }
   Agent._next = 1; // running id counter, for labelling in the viewer

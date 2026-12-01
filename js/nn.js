@@ -1,218 +1,300 @@
 /*
- * nn.js — a tiny feed-forward neural network + genetic-algorithm helpers.
+ * nn.js — the brain, its genome, and how both change.
  *
- * The network is the "brain" of every agent. It changes on TWO timescales:
+ * Every animal runs a small recurrent network: inputs → hidden 1 → hidden 2 →
+ * [steer, throttle], where hidden 2 also hears its own previous state. That
+ * loop is a short-term memory: an animal can remember what it was chasing after
+ * it slips behind a rock. A linear critic reads hidden 2 and predicts how well
+ * things are about to go; only the learning rule uses it.
  *
- *   1. Across lives — evolution. The weights and biases are a genome we flatten
- *      to a plain array, cross over between two parents, and mutate to make a
- *      child. Animals that survive and breed pass on their brains.
+ * Brains change on two timescales:
+ *   - Across lives: parents' genomes are crossed neuron by neuron and mutated.
+ *     Each genome carries its own mutation size and learning speed, so those
+ *     evolve too.
+ *   - Within a life: an actor-critic with eligibility traces (see `learn`).
  *
- *   2. Within a life — learning. Each animal also adapts its OWN brain as it
- *      goes, by reward-modulated Hebbian plasticity (see `reinforce`): a
- *      dopamine-like reward signal (energy gained, danger avoided) strengthens
- *      whichever connections were just firing when things went well and weakens
- *      them when they went badly. So a newborn starts with an evolved instinct
- *      and then genuinely gets better — or worse — from its own experience.
- *
- * No external dependencies — everything is hand-rolled so the whole thing runs
- * by just opening index.html in a browser.
+ * Genome layout: [network weights | critic weights | 2 meta genes].
+ * No dependencies.
  */
 (function (global) {
   'use strict';
 
-  // Standard-normal random number (Box–Muller transform). Used to seed weights
-  // and to perturb them during mutation.
+  // ---- seeded randomness ---------------------------------------------------
+  // The whole simulation draws from one seedable stream, so a world can be
+  // recreated from its seed and a saved one resumes exactly where it stopped.
+
+  let rngState = (Math.random() * 4294967296) >>> 0;
+  function random() {
+    rngState = (rngState + 0x6D2B79F5) >>> 0;
+    let t = rngState;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+  const getSeed = () => rngState;
+  const setSeed = (s) => { rngState = s >>> 0; };
+
   function randn() {
     let u = 0, v = 0;
-    while (u === 0) u = Math.random();
-    while (v === 0) v = Math.random();
+    while (u === 0) u = random();
+    while (v === 0) v = random();
     return Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
   }
 
-  // How many numbers a flat genome needs for a given layer spec, e.g.
-  // genomeLength([33, 24, 14, 2]) — every weight plus every bias.
-  function genomeLength(layers) {
-    let n = 0;
-    for (let l = 1; l < layers.length; l++) n += layers[l] * layers[l - 1] + layers[l];
-    return n;
+  // ---- genome geometry -----------------------------------------------------
+
+  const META = 2; // [log mutation-size multiplier, log learning-rate multiplier]
+  const LIMIT = 6;
+
+  // Offsets of each block inside the flat genome, cached per layer shape.
+  const geomCache = {};
+  function geometry(layers) {
+    const key = layers.join();
+    if (geomCache[key]) return geomCache[key];
+    const [ni, n1, n2, no] = layers;
+    const g = { ni, n1, n2, no };
+    g.w1 = 0;
+    g.w2 = g.w1 + n1 * (ni + 1);      // each neuron: its incoming weights, then bias
+    g.row2 = n1 + n2 + 1;             // hidden 2 also reads its own last state
+    g.w3 = g.w2 + n2 * g.row2;
+    g.critic = g.w3 + no * (n2 + 1);
+    g.meta = g.critic + n2 + 1;
+    g.length = g.meta + META;
+    // Start index of every neuron's gene block, for neuron-wise crossover.
+    g.blocks = [];
+    for (let o = 0; o < n1; o++) g.blocks.push(g.w1 + o * (ni + 1));
+    for (let o = 0; o < n2; o++) g.blocks.push(g.w2 + o * g.row2);
+    for (let o = 0; o < no; o++) g.blocks.push(g.w3 + o * (n2 + 1));
+    g.blocks.push(g.critic, g.meta, g.length);
+    return (geomCache[key] = g);
   }
+  const genomeLength = (layers) => geometry(layers).length;
+
+  // ---- the network ---------------------------------------------------------
 
   class NeuralNet {
-    // `layers` is an array of layer sizes, e.g. [33, 24, 14, 2].
     constructor(layers) {
       this.layers = layers.slice();
-      this.weights = []; // weights[l][o][i]  — layer l, output node o, input node i
-      this.biases = [];  // biases[l][o]
-
-      for (let l = 1; l < layers.length; l++) {
-        const inSize = layers[l - 1];
-        const outSize = layers[l];
-        const w = [];
-        for (let o = 0; o < outSize; o++) {
-          const row = new Float32Array(inSize);
-          for (let i = 0; i < inSize; i++) row[i] = randn() * 0.8;
-          w.push(row);
-        }
-        this.weights.push(w);
-
-        const b = new Float32Array(outSize);
-        for (let o = 0; o < outSize; o++) b[o] = randn() * 0.4;
-        this.biases.push(b);
-      }
-
-      // Activations are cached so the visualiser can draw a live snapshot of
-      // what the selected agent's brain is doing.
+      const g = (this.geom = geometry(layers));
+      this.w = new Float32Array(g.length);
+      // Scale initial weights by fan-in so fresh neurons start responsive
+      // instead of pinned at ±1 where neither learning nor mutation can move them.
+      const fill = (at, n, fan, gain) => {
+        const s = gain / Math.sqrt(fan);
+        for (let k = 0; k < n; k++) this.w[at + k] = randn() * s;
+      };
+      fill(g.w1, g.n1 * (g.ni + 1), g.ni, 2.2);
+      fill(g.w2, g.n2 * g.row2, g.row2, 1.6);
+      fill(g.w3, g.no * (g.n2 + 1), g.n2, 1.6);
+      this.birth = this.w.slice();
       this.activations = layers.map((n) => new Float32Array(n));
+      this.mem = new Float32Array(g.n2);    // hidden 2 one step ago
+      this.noise = new Float32Array(g.no);
+      this.trace = null;                    // allocated on first learning step
+      this.value = 0;                       // critic's estimate for this step
+      this.primed = false;                  // is there a previous step to learn from?
+      this.age = 0;                         // learning steps, for trace housekeeping
+      this.plasticity = 0;                  // how far the weights are from birth, summed
     }
 
-    // Run one forward pass. `input` length must equal layers[0]. Every layer
-    // (including the output) uses tanh, so outputs land in [-1, 1].
-    //
-    // If `sigma` > 0, a small Gaussian "exploration" jitter is added to each
-    // neuron and remembered (this.noise). That jitter is what makes lifetime
-    // learning possible: reinforce() later credits or blames exactly the jitter
-    // that happened to precede a good or bad outcome, so the brain is nudged
-    // toward the actions that earn reward (see reinforce).
+    // One step of thought. sigma > 0 adds exploration to the two outputs.
     forward(input, sigma) {
-      const a0 = this.activations[0];
-      for (let i = 0; i < a0.length; i++) a0[i] = input[i];
-
-      if (sigma && !this.noise) {
-        this.noise = this.activations.map((a) => new Float32Array(a.length));
-        this.rBar = 0;       // running-mean reward (the learning baseline)
-        this.plasticity = 0; // total |Δweight| this life — "how much it has learned"
-      }
-
-      for (let l = 0; l < this.weights.length; l++) {
-        const w = this.weights[l];
-        const b = this.biases[l];
-        const prev = this.activations[l];
-        const out = this.activations[l + 1];
-        const nz = sigma ? this.noise[l + 1] : null;
-        for (let o = 0; o < w.length; o++) {
-          let sum = b[o];
-          const row = w[o];
-          for (let i = 0; i < row.length; i++) sum += row[i] * prev[i];
-          let v = Math.tanh(sum);
-          if (nz) { const e = randn() * sigma; nz[o] = e; v += e; }
-          out[o] = v;
-        }
-      }
-      return this.activations[this.activations.length - 1];
-    }
-
-    // ---- lifetime learning (policy gradient with eligibility traces) -------
-    //
-    // Call once per step, AFTER forward(input, sigma) and after the step's
-    // outcome is known, passing the reward earned this step. Two pieces:
-    //
-    //   1. Each step every connection accrues an ELIGIBILITY trace of the
-    //      exploration it just tried, fading over time:
-    //          e ← trace·e + noise[post] · pre
-    //      The trace is why a reward that only lands at the end of a chase or a
-    //      forage still teaches the whole approach that led to it — the steps
-    //      leading up to the payoff are still "eligible" when it arrives. Without
-    //      it, only the final step gets credit and the animal never learns the
-    //      run-up (it just drifts on noise).
-    //
-    //   2. When the reward beats the running baseline (advantage A>0), every
-    //      eligible connection is nudged the way its recent exploration pointed;
-    //      when it falls short, the other way:
-    //          w ← clamp( w + rate · A · e )
-    //
-    // Over a life this ascends the reward gradient, so the animal genuinely gets
-    // better at what earns it energy — and, for prey, safer, since looming
-    // danger is a negative reward. The baseline is a slow running mean, so only
-    // outcomes that beat the norm move the weights.
-    reinforce(reward, p) {
-      if (!this.noise) return; // forward() ran without exploration; nothing to credit
-      if (!this.elig) {
-        this.elig = this.weights.map((w) => w.map((row) => new Float32Array(row.length)));
-        this.eligB = this.biases.map((b) => new Float32Array(b.length));
-      }
-      const A = reward - this.rBar;
-      const rate = p.rate, trace = p.trace, clamp = 6;
-      const acts = this.activations, noise = this.noise;
-      let moved = 0;
-      for (let l = 0; l < this.weights.length; l++) {
-        const W = this.weights[l], B = this.biases[l];
-        const E = this.elig[l], EB = this.eligB[l];
-        const pre = acts[l], nz = noise[l + 1];
-        for (let o = 0; o < W.length; o++) {
-          const no = nz[o];
-          const row = W[o], erow = E[o];
-          for (let i = 0; i < row.length; i++) {
-            const e = trace * erow[i] + no * pre[i];
-            erow[i] = e;
-            let nw = row[i] + rate * A * e;
-            if (nw > clamp) nw = clamp; else if (nw < -clamp) nw = -clamp;
-            moved += nw > row[i] ? nw - row[i] : row[i] - nw;
-            row[i] = nw;
-          }
-          const eb = trace * EB[o] + no;
-          EB[o] = eb;
-          let nb = B[o] + rate * A * eb;
-          if (nb > clamp) nb = clamp; else if (nb < -clamp) nb = -clamp;
-          B[o] = nb;
-        }
-      }
-      this.plasticity += moved;
-      this.rBar += p.baseline * (reward - this.rBar);
-    }
-
-    // Flatten every weight and bias into a single flat array (the genome).
-    toGenome() {
-      const g = [];
-      for (let l = 0; l < this.weights.length; l++) {
-        const w = this.weights[l];
-        for (let o = 0; o < w.length; o++) {
-          const row = w[o];
-          for (let i = 0; i < row.length; i++) g.push(row[i]);
-        }
-        const b = this.biases[l];
-        for (let o = 0; o < b.length; o++) g.push(b[o]);
-      }
-      return g;
-    }
-
-    // Load weights/biases back from a flat genome array.
-    fromGenome(g) {
+      const g = this.geom, w = this.w;
+      const A = this.activations, x = A[0], h1 = A[1], h2 = A[2], out = A[3];
+      const { ni, n1, n2, no } = g;
+      for (let i = 0; i < ni; i++) x[i] = input[i];
       let k = 0;
-      for (let l = 0; l < this.weights.length; l++) {
-        const w = this.weights[l];
-        for (let o = 0; o < w.length; o++) {
-          const row = w[o];
-          for (let i = 0; i < row.length; i++) row[i] = g[k++];
-        }
-        const b = this.biases[l];
-        for (let o = 0; o < b.length; o++) b[o] = g[k++];
+      for (let o = 0; o < n1; o++) {
+        let s = 0;
+        for (let i = 0; i < ni; i++) s += w[k++] * x[i];
+        h1[o] = Math.tanh(s + w[k++]);
       }
-      return this;
+      const mem = this.mem;
+      mem.set(h2);
+      for (let o = 0; o < n2; o++) {
+        let s = 0;
+        for (let i = 0; i < n1; i++) s += w[k++] * h1[i];
+        for (let i = 0; i < n2; i++) s += w[k++] * mem[i];
+        h2[o] = Math.tanh(s + w[k++]);
+      }
+      for (let o = 0; o < no; o++) {
+        let s = 0;
+        for (let i = 0; i < n2; i++) s += w[k++] * h2[i];
+        const mean = Math.tanh(s + w[k++]);
+        const e = sigma ? randn() * sigma : 0;
+        this.noise[o] = e;
+        out[o] = mean + e;
+      }
+      return out;
     }
 
-    clone() {
-      return new NeuralNet(this.layers).fromGenome(this.toGenome());
+    // ---- lifetime learning ------------------------------------------------
+    //
+    // Call right after forward(), with the reward earned since the previous
+    // forward(). The critic's surprise
+    //     δ = reward + γ·V(now) − V(before)
+    // says whether the last moments went better or worse than expected, and
+    // every weight moves along its eligibility trace by that much. The traces
+    // hold the exact (backpropagated) gradient of the exploration tried so far,
+    // so a catch credits the whole approach. A weak spring pulls weights back
+    // to the inborn genome, which stops unlucky animals drifting into nonsense.
+    learn(reward, p) {
+      const g = this.geom, w = this.w;
+      const { ni, n1, n2, no } = g;
+      const A = this.activations, x = A[0], h1 = A[1], h2 = A[2], out = A[3];
+      if (!this.trace) this.trace = new Float32Array(g.meta);
+      const T = this.trace;
+
+      let v = w[g.critic + n2];
+      for (let i = 0; i < n2; i++) v += w[g.critic + i] * h2[i];
+
+      if (this.primed) {
+        let d = reward + p.gamma * v - this.value;
+        if (d > 1) d = 1; else if (d < -1) d = -1;
+        const rate = p.rate * Math.exp(w[g.meta + 1]) * d;
+        for (let i = 0; i < g.critic; i++) w[i] += rate * T[i];
+        const cr = p.criticRate * d;
+        for (let i = g.critic; i < g.meta; i++) w[i] += cr * T[i];
+      }
+
+      // Housekeeping every 16 steps, since it touches every weight: the spring,
+      // the weight limit, and flushing traces that have faded to (slow,
+      // denormal) almost-nothing.
+      if (++this.age % 16 === 0) {
+        const spring = 16 * p.anchor, birth = this.birth;
+        let drift = 0;
+        for (let i = 0; i < g.critic; i++) {
+          if (T[i] < 1e-9 && T[i] > -1e-9) T[i] = 0;
+          const d = (w[i] - birth[i]) * (1 - spring);
+          const nw = birth[i] + d;
+          w[i] = nw > LIMIT ? LIMIT : nw < -LIMIT ? -LIMIT : nw;
+          drift += Math.abs(d);
+        }
+        this.plasticity = drift;
+      }
+      // Fold this step's gradient into the traces.
+      const decay = p.trace;
+      const d2 = this._d2 || (this._d2 = new Float32Array(n2));
+      const d1 = this._d1 || (this._d1 = new Float32Array(n1));
+      d2.fill(0); d1.fill(0);
+      let k = g.w3;
+      for (let o = 0; o < no; o++) {
+        const mean = out[o] - this.noise[o];
+        const go = this.noise[o] * (1 - mean * mean);
+        for (let i = 0; i < n2; i++) { d2[i] += go * w[k]; T[k] = decay * T[k] + go * h2[i]; k++; }
+        T[k] = decay * T[k] + go; k++;
+      }
+      k = g.w2;
+      for (let o = 0; o < n2; o++) {
+        const go = d2[o] * (1 - h2[o] * h2[o]);
+        for (let i = 0; i < n1; i++) { d1[i] += go * w[k]; T[k] = decay * T[k] + go * h1[i]; k++; }
+        for (let i = 0; i < n2; i++) { T[k] = decay * T[k] + go * this.mem[i]; k++; }
+        T[k] = decay * T[k] + go; k++;
+      }
+      k = g.w1;
+      for (let o = 0; o < n1; o++) {
+        const go = d1[o] * (1 - h1[o] * h1[o]);
+        for (let i = 0; i < ni; i++) { T[k] = decay * T[k] + go * x[i]; k++; }
+        T[k] = decay * T[k] + go; k++;
+      }
+      for (let i = 0; i < n2; i++) T[g.critic + i] = decay * T[g.critic + i] + h2[i];
+      T[g.critic + n2] = decay * T[g.critic + n2] + 1;
+
+      this.value = v;
+      this.primed = true;
+    }
+
+    // Drop any half-finished learning step (learning was switched off).
+    forget() { this.primed = false; if (this.trace) this.trace.fill(0); }
+
+    toGenome() { return this.w.slice(); }
+
+    // What children inherit: the inborn genome plus a share of what was learned.
+    heritable(share) {
+      const out = this.birth.slice();
+      for (let i = 0; i < out.length; i++) out[i] += share * (this.w[i] - out[i]);
+      return out;
+    }
+
+    fromGenome(g) {
+      this.w.set(g);
+      this.birth.set(g);
+      return this;
     }
   }
 
-  // Uniform crossover: each gene is copied from parent a or b at random.
-  function crossover(a, b) {
-    const child = new Array(a.length);
-    for (let i = 0; i < a.length; i++) child[i] = Math.random() < 0.5 ? a[i] : b[i];
+  // ---- evolution -----------------------------------------------------------
+
+  // Neuron-wise crossover: each neuron comes whole from one parent. Mixing
+  // single weights breaks up circuits that only work together.
+  function crossover(a, b, layers) {
+    const child = new Float32Array(a.length);
+    const bl = geometry(layers).blocks;
+    for (let n = 0; n + 1 < bl.length; n++) {
+      const src = random() < 0.5 ? a : b;
+      for (let i = bl[n]; i < bl[n + 1]; i++) child[i] = src[i];
+    }
     return child;
   }
 
-  // Gaussian mutation with clamping so weights can't explode.
-  function mutate(g, rate, amount) {
-    for (let i = 0; i < g.length; i++) {
-      if (Math.random() < rate) {
-        g[i] += randn() * amount;
-        if (g[i] > 6) g[i] = 6;
-        else if (g[i] < -6) g[i] = -6;
-      }
+  // Self-adaptive mutation, in place: the genome's own meta gene scales its
+  // step size, and drifts first so good step sizes hitch-hike on good brains.
+  function mutate(g, rate, amount, layers) {
+    const geo = geometry(layers);
+    const nudge = (i, s, lo, hi) => { g[i] = Math.max(lo, Math.min(hi, g[i] + randn() * s)); };
+    nudge(geo.meta, 0.15, -1.6, 0.7);
+    nudge(geo.meta + 1, 0.15, -1.5, 1);
+    const sd = amount * Math.exp(g[geo.meta]);
+    for (let i = 0; i < geo.critic; i++) { // critic weights are learned, not mutated
+      if (random() < rate) nudge(i, sd, -LIMIT, LIMIT);
     }
     return g;
   }
 
-  global.NN = { NeuralNet, crossover, mutate, randn, genomeLength };
+  // Fit a genome evolved with fewer senses to today's network. New inputs start
+  // unconnected, so the brain acts exactly as it did before. Returns null if
+  // the genome can't be made to fit.
+  function adapt(g, layers) {
+    if (g.length === genomeLength(layers)) return g;
+    const [ni, n1, n2, no] = layers;
+    const was = ni - (genomeLength(layers) - g.length) / n1;
+    if (!Number.isInteger(was) || was < 1 || was > ni) return null;
+    const a = geometry([was, n1, n2, no]), b = geometry(layers), out = new Float32Array(b.length);
+    for (let o = 0; o < n1; o++) {
+      const from = o * (was + 1), to = o * (ni + 1);
+      for (let i = 0; i < was; i++) out[to + i] = g[from + i];
+      out[to + ni] = g[from + was];
+    }
+    for (let i = 0; i < a.length - a.w2; i++) out[b.w2 + i] = g[a.w2 + i];
+    return out;
+  }
+
+  // ---- compact text form (pre-trained file and exported worlds) -------------
+
+  function encode(f32) {
+    const q = new Int16Array(f32.length);
+    for (let i = 0; i < q.length; i++) q[i] = Math.max(-32767, Math.min(32767, Math.round(f32[i] * 4096)));
+    return bytesToText(new Uint8Array(q.buffer));
+  }
+  function decode(text) {
+    const q = new Int16Array(textToBytes(text).buffer);
+    const f = new Float32Array(q.length);
+    for (let i = 0; i < f.length; i++) f[i] = q[i] / 4096;
+    return f;
+  }
+  function bytesToText(u8) {
+    let s = '';
+    for (let i = 0; i < u8.length; i += 8192) s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192));
+    return btoa(s);
+  }
+  function textToBytes(text) {
+    const s = atob(text), u8 = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) u8[i] = s.charCodeAt(i);
+    return u8;
+  }
+
+  global.NN = {
+    NeuralNet, crossover, mutate, random, randn, getSeed, setSeed,
+    genomeLength, geometry, adapt, encode, decode, bytesToText, textToBytes,
+  };
 })(window);

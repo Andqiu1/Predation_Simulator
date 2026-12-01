@@ -1,81 +1,66 @@
-/* Headless viability probe. Loads the sim modules and runs the ecosystem,
- * reporting population over time. Not shipped — deleted after tuning. */
+/* Headless ecology check: how healthy do worlds stay, and how skilled do the
+ * animals get? Runs RUNS worlds across CPU cores.
+ *
+ *   node _probe.js
+ *   MODE=scratch RUNS=8 STEPS=20000 OVR='{"learningOn":false}' node _probe.js
+ */
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const { Worker, isMainThread, parentPort } = require('worker_threads');
 global.window = global;
-for (const f of ['nn.js', 'agent.js', 'world.js', 'pretrained.js']) {
-  (0, eval)(fs.readFileSync(path.join(__dirname, 'js', f), 'utf8'));
+for (const f of ['nn.js', 'agent.js', 'terrain.js', 'rules.js', 'world.js', 'pretrained.js']) {
+  const p = f === 'pretrained.js' && process.env.BRAINS || path.join(__dirname, 'js', f);
+  (0, eval)(fs.readFileSync(p, 'utf8'));
 }
+Object.assign(CONFIG, JSON.parse(process.env.OVR || '{}'));
+const STEPS = parseInt(process.env.STEPS || '20000', 10);
+const RUNS = parseInt(process.env.RUNS || '8', 10);
 
-const ovr = process.env.PROBE_OVR ? JSON.parse(process.env.PROBE_OVR) : {};
-Object.assign(CONFIG, ovr);
-const MODE = process.env.MODE || 'scratch'; // 'scratch' | 'trained'
-
-const RUNS = parseInt(process.env.RUNS || '5', 10);
-const STEPS = parseInt(process.env.STEPS || '60000', 10);
-
-let extinctPrey = 0, extinctPred = 0, bothAlive = 0;
-const finals = [];
-
-for (let run = 0; run < RUNS; run++) {
-  const w = new World(CONFIG);
-  if (MODE === 'trained') w.loadPretrained(window.PRETRAINED);
-  let minPrey = 1e9, minPred = 1e9, maxPrey = 0, maxPred = 0;
-  let preyDead = -1, predDead = -1;
-  let inRockHits = 0, samples = 0;
-
-  // classify deaths by inspecting soon-to-be-pruned corpses
-  const cause = { preyStarve: 0, preyGorge: 0, preyEaten: 0, predStarve: 0, predGorge: 0 };
-  const origPrune = w.pruneDead.bind(w);
-  w.pruneDead = function () {
-    for (const a of this.agents) {
-      if (a.alive) continue;
-      if (a.type === 'prey') {
-        if (a.energy <= 0) cause.preyStarve++;
-        else if (a.energy >= CONFIG.lethalEnergy) cause.preyGorge++;
-        else cause.preyEaten++;
-      } else {
-        if (a.energy >= CONFIG.lethalEnergy) cause.predGorge++;
-        else cause.predStarve++;
-      }
-    }
-    origPrune();
-  };
-
+function run(seed) {
+  NN.setSeed(1000 + seed);
+  const w = new World(Rules.apply(Object.create(CONFIG), JSON.parse(process.env.RULES || '{}')));
+  if (process.env.MODE !== 'scratch') w.loadPretrained(PRETRAINED);
+  w.hidden = true;
+  const r = { prey: 0, pred: 0, minPrey: 1e9, minPred: 1e9, maxPrey: 0, maxPred: 0, low: 0 };
+  let n = 0, predSteps = 0, preySteps = 0, half = null;
+  const t0 = Date.now();
   for (let s = 0; s < STEPS; s++) {
     w.step();
-    if (s % 500 === 0) {
-      const np = w.countAlive('prey'), nd = w.countAlive('predator');
-      minPrey = Math.min(minPrey, np); minPred = Math.min(minPred, nd);
-      maxPrey = Math.max(maxPrey, np); maxPred = Math.max(maxPred, nd);
-      if (np === 0 && preyDead < 0) preyDead = s;
-      if (nd === 0 && predDead < 0) predDead = s;
-      // sanity: any live agent buried in a rock?
-      for (const a of w.agents) {
-        if (a.alive && w._inRock(a.x, a.y, -1)) inRockHits++;
-      }
-      samples++;
-    }
+    const py = w.countAlive('prey'), pd = w.countAlive('predator');
+    if (s === STEPS / 2) { half = { k: w.totalKills, f: w.totalForage }; predSteps = preySteps = 0; }
+    predSteps += pd; preySteps += py;
+    r.prey += py; r.pred += pd; n++;
+    r.minPrey = Math.min(r.minPrey, py); r.minPred = Math.min(r.minPred, pd);
+    r.maxPrey = Math.max(r.maxPrey, py); r.maxPred = Math.max(r.maxPred, pd);
+    if (py < 10 || pd < 2) r.low++; // on the brink
   }
-  const np = w.countAlive('prey'), nd = w.countAlive('predator');
-  const food = w.countFood();
-  if (np === 0) extinctPrey++;
-  if (nd === 0) extinctPred++;
-  if (np > 0 && nd > 0) bothAlive++;
-  const rec = { run, prey: np, pred: nd, food,
-    minPrey, minPred, maxPrey, maxPred,
-    preyDead: preyDead < 0 ? '-' : preyDead,
-    predDead: predDead < 0 ? '-' : predDead,
-    births: w.births, deaths: w.deaths, inRockHits, cause };
-  finals.push(rec);
-  const c = rec.cause;
-  console.log(
-    `run${rec.run}: prey=${rec.prey} pred=${rec.pred} food=${rec.food} | ` +
-    `preyRange[${rec.minPrey}-${rec.maxPrey}] predRange[${rec.minPred}-${rec.maxPred}] | ` +
-    `preyDied@${rec.preyDead} predDied@${rec.predDead} | births=${rec.births} deaths=${rec.deaths} | ` +
-    `preyDeath(starve=${c.preyStarve} eaten=${c.preyEaten} gorge=${c.preyGorge}) ` +
-    `predDeath(starve=${c.predStarve} gorge=${c.predGorge})`);
+  r.prey /= n; r.pred /= n; r.low = (100 * r.low) / n;
+  r.ext = w.extinctions.prey + w.extinctions.predator;
+  r.hunt = (1000 * (w.totalKills - half.k)) / predSteps;
+  r.forage = (1000 * (w.totalForage - half.f)) / preySteps;
+  r.gen = w.history[w.history.length - 1].gen;
+  r.rate = (1000 * STEPS) / (Date.now() - t0);
+  return r;
 }
 
-console.log(`SUMMARY [${MODE}] ovr=${JSON.stringify(ovr)}`);
-console.log(`  bothAlive=${bothAlive}/${RUNS} preyExtinct=${extinctPrey} predExtinct=${extinctPred}`);
+if (!isMainThread) parentPort.on('message', (s) => parentPort.postMessage(run(s)));
+else {
+  const out = [];
+  let next = 0;
+  for (let i = 0; i < Math.min(RUNS, os.cpus().length); i++) {
+    const w = new Worker(__filename);
+    const feed = () => (next < RUNS ? w.postMessage(next++) : w.terminate());
+    w.on('message', (r) => {
+      out.push(r);
+      feed();
+      if (out.length < RUNS) return;
+      const m = (k) => out.reduce((s, x) => s + x[k], 0) / out.length;
+      console.log(`prey ${m('prey').toFixed(0)} [${m('minPrey').toFixed(1)}-${m('maxPrey').toFixed(0)}]  ` +
+        `pred ${m('pred').toFixed(1)} [${m('minPred').toFixed(1)}-${m('maxPred').toFixed(0)}]  ` +
+        `on the brink ${m('low').toFixed(1)}% of steps  extinctions/world ${m('ext').toFixed(1)}  ` +
+        `catches/1k ${m('hunt').toFixed(2)}  meals/1k ${m('forage').toFixed(2)}  gen ${m('gen').toFixed(1)}  ${m('rate').toFixed(0)} steps/s`);
+    });
+    feed();
+  }
+}

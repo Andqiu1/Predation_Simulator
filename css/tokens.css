@@ -1,0 +1,140 @@
+/*
+ * tokens.css — the only place a colour, size, font or duration is decided.
+ *
+ * Base tokens are raw values. Role tokens say what a value is for. Stylesheets
+ * and canvases (js/viz.js) use role tokens only, so a new theme means changing
+ * this file and nothing else.
+ */
+:root {
+  /* ---- base: desk ---- */
+  --stone-100: #ecede6;
+  --stone-200: #d6d8cd;
+  --stone-300: #c3c6b9;
+  --stone-500: #8b9082;
+  --stone-700: #4c5148;
+  --stone-900: #20241f;
+  --white: #ffffff;
+  --pine: #2d4a3a;
+  --pine-deep: #1f3629;
+  --pine-pale: #cddbcb;
+  --brick: #a3341f;
+
+  /* ---- base: land ---- */
+  --dry-1: #b3a566;
+  --dry-2: #a29a59;
+  --grass-1: #8f9350;
+  --grass-2: #7a8748;
+  --lush-1: #647a40;
+  --lush-2: #506a38;
+  --shade: #3f5331;
+  --earth: #9c8554;
+  --water-1: #5f8484;
+  --water-2: #49706f;
+  --water-3: #395b5e;
+  --reed: #8f9a55;
+  --rock-1: #b9b3a4;
+  --rock-2: #948e82;
+  --rock-3: #6f6a63;
+  --rock-4: #484541;
+
+  /* ---- base: animals ---- */
+  --rust: #cd6327;
+  --rust-dark: #8c3b14;
+  --bone: #f1e4cb;
+  --hare: #dfe3e6;
+  --hare-dark: #8f9ba8;
+  --outline: #231d18;
+  --leaf: #2f6b2c;
+  --leaf-light: #8cc24a;
+  --berry: #d4213d;
+  --slate: #43618a;
+  --signal: #ffe14d;
+
+  /* ---- base: scales ---- */
+  --size-1: 0.75rem;
+  --size-2: 0.8125rem;
+  --size-3: 1.0625rem;
+  --step-1: 4px;
+  --step-2: 8px;
+  --step-3: 12px;
+  --step-4: 18px;
+
+  /* ---- role: surfaces and text ---- */
+  --page: var(--stone-300);
+  --panel: var(--stone-200);
+  --well: var(--white);
+  --text: var(--stone-900);
+  --text-quiet: var(--stone-700);
+  --edge-light: var(--white);
+  --edge-dark: var(--stone-500);
+  --edge-hard: var(--stone-700);
+  --title: var(--pine);
+  --on-title: var(--white);
+  --selected: var(--pine);
+  --on-selected: var(--white);
+  --hint: var(--pine-pale);
+  --button: var(--stone-200);
+  --button-hover: var(--stone-100);
+  --action: var(--pine);
+  --action-hover: var(--pine-deep);
+  --on-action: var(--white);
+  --focus-ring: var(--pine-deep);
+  --danger: var(--brick);
+
+  /* ---- role: the map ---- */
+  --map-dry-1: var(--dry-1);
+  --map-dry-2: var(--dry-2);
+  --map-grass-1: var(--grass-1);
+  --map-grass-2: var(--grass-2);
+  --map-lush-1: var(--lush-1);
+  --map-lush-2: var(--lush-2);
+  --map-shade: var(--shade);
+  --map-earth: var(--earth);
+  --map-water-1: var(--water-1);
+  --map-water-2: var(--water-2);
+  --map-water-3: var(--water-3);
+  --map-reed: var(--reed);
+  --map-rock-1: var(--rock-1);
+  --map-rock-2: var(--rock-2);
+  --map-rock-3: var(--rock-3);
+  --map-rock-4: var(--rock-4);
+  --map-predator: var(--rust);
+  --map-predator-dark: var(--rust-dark);
+  --map-predator-pale: var(--bone);
+  --map-prey: var(--hare);
+  --map-prey-dark: var(--hare-dark);
+  --map-prey-pale: var(--white);
+  --map-outline: var(--outline);
+  --map-leaf: var(--leaf);
+  --map-leaf-light: var(--leaf-light);
+  --map-berry: var(--berry);
+  --map-night: #101a38;
+  --map-winter: #dfe6e4;
+  --map-track: var(--signal);
+
+  /* ---- role: charts and brain ---- */
+  --chart-predator: #b04d17;
+  --chart-prey: var(--slate);
+  --chart-plant: #4d7a35;
+  --chart-grid: var(--stone-200);
+  --chart-text: var(--stone-700);
+  --brain-excite: #b04d17;
+  --brain-inhibit: var(--slate);
+  --brain-rest: var(--white);
+  --brain-edge: var(--stone-500);
+  --brain-terrain: var(--stone-700);
+
+  /* ---- role: type ---- */
+  --font: Tahoma, Verdana, "DejaVu Sans", sans-serif;
+  --text-small: var(--size-1);
+  --text-body: var(--size-2);
+  --text-lead: var(--size-3);
+  --weight-strong: 700;
+  --leading: 1.4;
+
+  /* ---- role: sizes ---- */
+  --line: 1px;
+  --control-height: 26px;
+  --rail-width: 240px;
+  --side-width: 348px;
+}

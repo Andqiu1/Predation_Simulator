@@ -1,1094 +1,503 @@
 /*
- * viz.js — all the drawing (pure rendering; never mutates world state).
+ * viz.js — all the drawing. Never changes the world.
  *
- * Three things get rendered:
- *   1. the world — a forest floor at dusk: mossy ground, boulders, bogs,
- *      berry plants, and animated creatures (foxes and voles), plus the
- *      selected agent's vision rays to the exact things it currently senses
- *   2. the selected agent's neural network — nodes glow with their live
- *      activation so you can literally watch which neurons are firing
- *   3. a live population chart — predators, prey and food over the whole run
- *
- * Static terrain (ground, boulders, bog stains) is painted once per world
- * reset into an offscreen canvas and blitted each frame; only living things
- * and water effects are redrawn.
+ * The map is pixel art made on the fly. Land is painted at one pixel per
+ * PIX world units from the same height, soil, rock and marsh the simulation
+ * uses: shaded by slope, then dithered down to a small palette. Animals are
+ * sprites, drawn part by part on the same grid for every direction and stride.
+ * Every colour comes from a role token in css/tokens.css.
  */
 (function (global) {
   'use strict';
 
-  const PRED_COLOR = '#e8674b';
-  const PREY_COLOR = '#5bc9a4';
-  const FOOD_COLOR = '#a6d96a';
-  const OBST_COLOR = '#c9b98a';
-  const CHAN = [PRED_COLOR, PREY_COLOR, FOOD_COLOR, OBST_COLOR]; // vision channels 0-3
+  const PIX = 1.5; // world units per art pixel
 
-  // The scalar inputs that follow the vision sectors, in order (see World.sense).
-  const SCALAR_LABELS = ['hunger', 'full', 'speed', 'bog', 'threat'];
-  const SCALAR_RING = ['#e2953f', '#d9c04a', '#7f9bd6', '#6fae6f', '#e8674b'];
+  let T = null;
+  function theme() {
+    if (T) return T;
+    const css = getComputedStyle(document.documentElement);
+    const v = (n) => css.getPropertyValue('--' + n).trim();
+    const rgb = (n) => { const h = parseInt(v(n).slice(1), 16); return [(h >> 16) & 255, (h >> 8) & 255, h & 255]; };
+    T = {
+      // Dry to lush; the dither picks between neighbours.
+      ground: ['dry-1', 'dry-2', 'grass-1', 'grass-2', 'lush-1', 'lush-2', 'shade'].map((n) => rgb('map-' + n)),
+      water: ['water-1', 'water-2', 'water-3'].map((n) => rgb('map-' + n)),
+      rock: ['rock-1', 'rock-2', 'rock-3', 'rock-4'].map((n) => rgb('map-' + n)),
+      earth: rgb('map-earth'), reed: rgb('map-reed'), shade: rgb('map-shade'),
+      predator: rgb('map-predator'), predatorDark: rgb('map-predator-dark'), predatorPale: rgb('map-predator-pale'),
+      prey: rgb('map-prey'), preyDark: rgb('map-prey-dark'), preyPale: rgb('map-prey-pale'),
+      outline: rgb('map-outline'), leaf: rgb('map-leaf'), leafLight: rgb('map-leaf-light'), berry: rgb('map-berry'),
+      track: v('map-track'), night: v('map-night'), winter: v('map-winter'), ink: v('map-outline'), splash: v('map-water-1'), blood: v('map-berry'),
+      cPred: v('chart-predator'), cPrey: v('chart-prey'), cPlant: v('chart-plant'),
+      grid: v('chart-grid'), label: v('chart-text'), text: v('text'),
+      excite: v('brain-excite'), inhibit: v('brain-inhibit'), rest: v('brain-rest'), link: v('brain-edge'),
+      font: v('font'),
+    };
+    T.chan = [T.cPred, T.cPrey, T.cPlant, v('brain-terrain')];
+    return T;
+  }
+  const font = (px, strong) => `${strong ? '700 ' : ''}${px}px ${theme().font}`;
+  const blank = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
 
-  // "#rrggbb" + alpha -> "rgba(r,g,b,a)". Used for soft translucent glows.
-  function withAlpha(hex, a) {
-    const n = parseInt(hex.slice(1), 16);
-    return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${a})`;
+  // ---- land ----------------------------------------------------------------
+
+  const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5].map((v) => (v + 0.5) / 16 - 0.5);
+
+  function paintLand(land, W, H) {
+    const t = theme(), N = Terrain.noise, seed = land.landSeed | 0;
+    const w = Math.round(W / PIX), h = Math.round(H / PIX);
+    const cv = blank(w, h), c = cv.getContext('2d');
+    const im = c.createImageData(w, h), d = im.data;
+    // Distance from each circle group, worked out once per pixel block.
+    const dist = (list, x, y) => {
+      let m = 1e9;
+      for (const k of list) { const v = Math.hypot(k.x - x, k.y - y) - k.radius; if (v < m) m = v; }
+      return m;
+    };
+    const heights = new Float32Array((w + 2) * (h + 2));
+    for (let j = 0; j < h + 2; j++) for (let i = 0; i < w + 2; i++) heights[j * (w + 2) + i] = Terrain.height(i * PIX, j * PIX, seed);
+    const soilLand = { seed, hazards: land.hazards };
+    const sc = 6, sw = Math.ceil(w / sc) + 2, soil = [];
+    for (let j = 0; j <= h / sc + 1; j++) for (let i = 0; i < sw; i++) soil.push(Terrain.fertility(soilLand, i * sc * PIX, j * sc * PIX));
+    // Bend the coordinates first, so patches don't show the noise's own grid.
+    const scrape = (x, y) => {
+      const u = x + 34 * (N(x / 37, y / 37, seed + 18) - 0.5), q = y + 34 * (N(x / 37 + 50, y / 37, seed + 19) - 0.5);
+      return 0.6 * N((u + q * 0.4) / 41, (q - u * 0.3) / 23, seed + 17) + 0.4 * N(u / 13 + q / 19, q / 12, seed + 20);
+    };
+    for (let j = 0; j < h; j++) {
+      for (let i = 0; i < w; i++) {
+        const x = i * PIX, y = j * PIX;
+        const hk = heights[j * (w + 2) + i];
+        const light = (heights[j * (w + 2) + i + 1] - hk) * 1 + (heights[(j + 1) * (w + 2) + i] - hk) * 1.4;
+        const grain = N(x / 5, y / 5, seed + 11) - 0.5, rag = N(x / 13, y / 13, seed + 12) - 0.5;
+        const speck = N(i * 0.97, j * 0.97, seed + 13);
+        const dither = BAYER[(j & 3) * 4 + (i & 3)];
+        const rk = dist(land.rocks, x, y) + rag * 5 + grain * 3;
+        const wt = dist(land.hazards, x, y) + rag * 9;
+        let col;
+        if (rk < 0) {
+          // Rock: facets lit from the top left, cracked, darker at the foot.
+          const facet = N(x / 11 + y / 17, y / 9 - x / 21, seed + 14);
+          const nx = dist(land.rocks, x + 4, y + 5) - dist(land.rocks, x - 4, y - 5);
+          let v = 1.5 + nx * 0.14 + (facet - 0.5) * 3 + dither * 0.8;
+          if (Math.abs(facet - 0.5) < 0.022) v = 3;
+          if (rk > -2.2) v = Math.max(v, 2.6);
+          col = t.rock[v < 0.5 ? 0 : v < 1.5 ? 1 : v < 2.5 ? 2 : 3];
+        } else if (wt < 0 && rk > 1) {
+          // Marsh: open water in the middle, tussocks and reeds at the edges.
+          const bank = -wt;
+          const tussock = N(x / 8, y / 6, seed + 15);
+          if (bank < 2.2) col = t.earth;
+          else if (tussock > 0.63 + bank * 0.004) col = speck > 0.62 ? t.reed : dither > 0 ? t.ground[4] : t.ground[5];
+          else {
+            const v = bank / 13 + dither * 0.9 + (N(x / 30, y / 4, seed + 16) - 0.5) * 1.8;
+            col = t.water[v < 0.6 ? 0 : v < 1.7 ? 1 : 2];
+          }
+        } else {
+          const a = (i / sc) | 0, b = (j / sc) | 0, fx = i / sc - a, fy = j / sc - b, k = b * sw + a;
+          const rich = (soil[k] * (1 - fx) + soil[k + 1] * fx) * (1 - fy) + (soil[k + sw] * (1 - fx) + soil[k + sw + 1] * fx) * fy;
+          let v = 0.5 + rich * 4.1 + light * 95 + grain * 1.3 + rag * 0.9 + dither * 1.15;
+          // The cover fringe round rock: scrub and shadow, a little deeper below.
+          if (rk < CONFIG.coverPad) v += 2.6 * (1 - (rk / CONFIG.coverPad) * 0.6) * (dist(land.rocks, x - 4, y - 6) < rk ? 1.15 : 0.95);
+          v = Math.max(0, Math.min(6, v));
+          col = t.ground[Math.round(v)];
+          // Bare scrapes on the thinnest soil, and the odd pebble or tuft.
+          if (rich < 0.32 && scrape(x, y) > 0.66 + rich * 0.25 + grain * 0.12 + dither * 0.07) col = t.earth;
+          else if (speck > 0.955) col = t.ground[Math.max(0, Math.round(v) - 2)];
+          else if (speck < 0.04) col = t.ground[Math.min(6, Math.round(v) + 2)];
+        }
+        const o = (j * w + i) * 4;
+        d[o] = col[0]; d[o + 1] = col[1]; d[o + 2] = col[2]; d[o + 3] = 255;
+      }
+    }
+    c.putImageData(im, 0, 0);
+    return cv;
   }
 
-  // Cheap deterministic pseudo-random in [0,1) — stable per seed, so plants
-  // and boulder details don't flicker between frames.
-  function hash01(n) {
-    const s = Math.sin(n) * 43758.5453123;
-    return s - Math.floor(s);
-  }
-
-  function rr(ctx, x, y, w, h, r) {
-    ctx.beginPath();
-    ctx.moveTo(x + r, y);
-    ctx.arcTo(x + w, y, x + w, y + h, r);
-    ctx.arcTo(x + w, y + h, x, y + h, r);
-    ctx.arcTo(x, y + h, x, y, r);
-    ctx.arcTo(x, y, x + w, y, r);
-    ctx.closePath();
-  }
-
-  // =====================================================================
-  // TERRAIN LAYER (cached offscreen; rebuilt when the world resets)
-  // =====================================================================
-
-  let terrainCanvas = null;
-  let terrainKey = '';
-
+  let layer = null, layerKey = null;
   function terrainLayer(world) {
-    const dpr = global.devicePixelRatio || 1;
-    const key = world.terrainVersion + '@' + dpr;
-    if (terrainCanvas && terrainKey === key) return terrainCanvas;
-    terrainKey = key;
-    terrainCanvas = document.createElement('canvas');
-    terrainCanvas.width = Math.round(world.w * dpr);
-    terrainCanvas.height = Math.round(world.h * dpr);
-    const t = terrainCanvas.getContext('2d');
-    t.setTransform(dpr, 0, 0, dpr, 0, 0);
-    paintTerrain(t, world);
-    return terrainCanvas;
+    if (layer && layerKey === world.terrainVersion) return layer;
+    layerKey = world.terrainVersion;
+    return (layer = paintLand(world, world.w, world.h));
   }
 
-  function paintTerrain(t, world) {
-    const w = world.w, h = world.h;
+  // ---- sprites ---------------------------------------------------------------
 
-    // Dusk forest floor.
-    const bg = t.createRadialGradient(w * 0.5, h * 0.42, 60, w * 0.5, h * 0.5, Math.max(w, h) * 0.75);
-    bg.addColorStop(0, '#1d2a1c');
-    bg.addColorStop(0.6, '#151f14');
-    bg.addColorStop(1, '#0e150e');
-    t.fillStyle = bg;
-    t.fillRect(0, 0, w, h);
+  const DIRS = 16, FRAMES = 4;
+  const sprites = {};
 
-    // Moss and leaf-litter patches.
-    for (let i = 0; i < 120; i++) {
-      const x = Math.random() * w, y = Math.random() * h;
-      const r = 10 + Math.random() * 48;
-      const g = t.createRadialGradient(x, y, 0, x, y, r);
-      const mossy = Math.random() < 0.65;
-      g.addColorStop(0, mossy
-        ? `rgba(86,124,66,${0.03 + Math.random() * 0.06})`
-        : `rgba(118,96,58,${0.03 + Math.random() * 0.045})`);
-      g.addColorStop(1, 'rgba(0,0,0,0)');
-      t.fillStyle = g;
-      t.beginPath(); t.arc(x, y, r, 0, TWO_PI); t.fill();
-    }
-
-    // Fine speckle — twigs, grit.
-    for (let i = 0; i < 650; i++) {
-      t.fillStyle = Math.random() < 0.5 ? 'rgba(190,220,160,0.035)' : 'rgba(0,0,0,0.06)';
-      t.fillRect(Math.random() * w, Math.random() * h, 1.2, 1.2);
-    }
-
-    // Grass tufts.
-    t.lineWidth = 1;
-    for (let i = 0; i < 90; i++) {
-      const x = Math.random() * w, y = Math.random() * h;
-      t.strokeStyle = `rgba(122,156,88,${0.08 + Math.random() * 0.08})`;
-      for (let b = 0; b < 3; b++) {
-        const a = -0.6 + b * 0.6 + (Math.random() - 0.5) * 0.4;
-        const len = 3 + Math.random() * 4;
-        t.beginPath();
-        t.moveTo(x, y);
-        t.quadraticCurveTo(x + a * len * 0.6, y - len * 0.7, x + a * len, y - len);
-        t.stroke();
-      }
-    }
-
-    // Dusk light shafts slanting in through the canopy from the upper-left — a
-    // few soft warm beams for depth and mood. Baked into the static layer.
-    t.save();
-    t.globalCompositeOperation = 'lighter';
-    t.translate(w * 0.22, -20);
-    t.rotate(0.42);
-    for (let i = 0; i < 5; i++) {
-      const bx = i * (w * 0.19) - w * 0.15;
-      const bw = 26 + (i % 2) * 22;
-      const g = t.createLinearGradient(bx, 0, bx + bw, 0);
-      g.addColorStop(0, 'rgba(230,210,150,0)');
-      g.addColorStop(0.5, `rgba(232,214,150,${0.020 + (i % 2) * 0.014})`);
-      g.addColorStop(1, 'rgba(230,210,150,0)');
-      t.fillStyle = g;
-      t.fillRect(bx, -60, bw, h * 1.9);
-    }
-    t.restore();
-
-    // Bogs — the murky standing water is static; ripples/bubbles are live.
-    for (const hz of world.hazards) {
-      let g = t.createRadialGradient(hz.x, hz.y, hz.radius * 0.8, hz.x, hz.y, hz.radius * 1.18);
-      g.addColorStop(0, 'rgba(38,52,34,0.5)');   // damp margin around the pool
-      g.addColorStop(1, 'rgba(38,52,34,0)');
-      t.fillStyle = g;
-      t.beginPath(); t.arc(hz.x, hz.y, hz.radius * 1.18, 0, TWO_PI); t.fill();
-
-      g = t.createRadialGradient(hz.x - hz.radius * 0.15, hz.y - hz.radius * 0.15, hz.radius * 0.1, hz.x, hz.y, hz.radius);
-      g.addColorStop(0, 'rgba(24,44,40,0.92)');
-      g.addColorStop(0.75, 'rgba(18,36,32,0.88)');
-      g.addColorStop(1, 'rgba(30,46,36,0.75)');
-      t.fillStyle = g;
-      t.beginPath(); t.arc(hz.x, hz.y, hz.radius, 0, TWO_PI); t.fill();
-
-      t.strokeStyle = 'rgba(150,190,120,0.14)'; // sickly sheen at the waterline
-      t.lineWidth = 1.5;
-      t.beginPath(); t.arc(hz.x, hz.y, hz.radius - 1, 0, TWO_PI); t.stroke();
-
-      for (let i = 0; i < 6; i++) { // scum rafts
-        const ang = Math.random() * TWO_PI, d = Math.random() * hz.radius * 0.75;
-        t.fillStyle = `rgba(112,146,84,${0.05 + Math.random() * 0.07})`;
-        t.beginPath();
-        t.ellipse(hz.x + Math.cos(ang) * d, hz.y + Math.sin(ang) * d,
-          4 + Math.random() * 9, 2 + Math.random() * 4, ang, 0, TWO_PI);
-        t.fill();
-      }
-    }
-
-    // A ring of denser undergrowth around each boulder — the cover prey shelter
-    // in. Painted before the boulders so the rocks sit on top of it.
-    const coverPad = (world.cfg && world.cfg.coverPad) || 0;
-    if (coverPad > 0) {
-      for (const rk of world.rocks) {
-        const rOut = rk.radius + coverPad;
-        const g = t.createRadialGradient(rk.x, rk.y, rk.radius * 0.9, rk.x, rk.y, rOut);
-        g.addColorStop(0, 'rgba(96,132,70,0.20)');
-        g.addColorStop(1, 'rgba(96,132,70,0)');
-        t.fillStyle = g;
-        t.beginPath(); t.arc(rk.x, rk.y, rOut, 0, TWO_PI); t.fill();
-        for (let k = 0; k < 14; k++) { // little tufts marking the cover edge
-          const a = (k / 14) * TWO_PI + hash01(rk.x + k) * 0.4;
-          const rad = rk.radius + coverPad * (0.4 + 0.5 * hash01(rk.y + k));
-          const gx = rk.x + Math.cos(a) * rad, gy = rk.y + Math.sin(a) * rad;
-          t.strokeStyle = `rgba(120,158,86,${0.16 + 0.1 * hash01(k + rk.x)})`;
-          t.lineWidth = 1;
-          t.beginPath();
-          t.moveTo(gx, gy);
-          t.lineTo(gx + (hash01(gx) - 0.5) * 4, gy - 3 - hash01(gy) * 3);
-          t.stroke();
-        }
-      }
-    }
-
-    for (const rk of world.rocks) drawBoulder(t, rk);
-
-    // Vignette + arena wall.
-    const v = t.createRadialGradient(w * 0.5, h * 0.5, Math.min(w, h) * 0.35, w * 0.5, h * 0.5, Math.max(w, h) * 0.72);
-    v.addColorStop(0, 'rgba(0,0,0,0)');
-    v.addColorStop(1, 'rgba(0,0,0,0.34)');
-    t.fillStyle = v;
-    t.fillRect(0, 0, w, h);
-    t.strokeStyle = 'rgba(196,224,178,0.08)';
-    t.lineWidth = 2;
-    t.strokeRect(1, 1, w - 2, h - 2);
+  // An animal is a list of parts, painted in order on its own grid facing
+  // right: [x, y, half-length, half-width, colour]. `sw` swings legs and tail.
+  function parts(type, sw, t) {
+    if (type === 'predator') return [
+      [3.2, 2.2 , 1.5, 0.75, t.predatorDark, sw * 1.3], [3.2, -2.2, 1.5, 0.75, t.predatorDark, -sw * 1.3],
+      [-3.2, 2.1, 1.6, 0.8, t.predatorDark, -sw * 1.3], [-3.2, -2.1, 1.6, 0.8, t.predatorDark, sw * 1.3],
+      [-6.6, sw * 0.7, 2.8, 1.35, t.predator], [-9.4, sw * 1.5, 1.6, 1.1, t.predatorPale],
+      [-0.6, 0, 4.6, 2.05, t.predator], [-1, 0, 3.4, 0.6, t.predatorDark],
+      [5.2, 0, 2.2, 1.9, t.predator], [7.4, 0, 1.3, 0.75, t.predatorPale],
+      [4.2, 1.75, 0.9, 0.8, t.predatorDark], [4.2, -1.75, 0.9, 0.8, t.predatorDark],
+    ];
+    return [
+      [-2.6, 1.9, 1.7, 0.85, t.preyDark, sw * 1.4], [-2.6, -1.9, 1.7, 0.85, t.preyDark, sw * 1.4],
+      [2.3, 1.2, 1.1, 0.6, t.preyDark, -sw * 1.2], [2.3, -1.2, 1.1, 0.6, t.preyDark, -sw * 1.2],
+      [-4.2, 0, 1, 0.95, t.preyPale],
+      [-0.8, 0, 3.3, 2.05, t.prey], [-1.4, 0, 1.7, 0.7, t.preyDark],
+      [3.1, 0, 1.7, 1.45, t.prey],
+      [1.5, 1, 1.9, 0.62, t.preyDark], [1.5, -1, 1.9, 0.62, t.preyDark],
+    ];
   }
 
-  // Irregular blob outline through a rock's jittered radius ring. Collision
-  // still uses the plain circle; the wobble is small enough not to lie.
-  function boulderPath(t, x, y, radius, verts, scale) {
-    const s = scale || 1;
-    const n = verts.length;
-    const px = [], py = [];
-    for (let k = 0; k < n; k++) {
-      const a = (k / n) * TWO_PI;
-      px.push(x + Math.cos(a) * radius * verts[k] * s);
-      py.push(y + Math.sin(a) * radius * verts[k] * s);
-    }
-    t.beginPath();
-    t.moveTo((px[0] + px[1]) / 2, (py[0] + py[1]) / 2);
-    for (let k = 1; k <= n; k++) {
-      const a = k % n, b = (k + 1) % n;
-      t.quadraticCurveTo(px[a], py[a], (px[a] + px[b]) / 2, (py[a] + py[b]) / 2);
-    }
-    t.closePath();
-  }
-
-  function drawBoulder(t, rk) {
-    // Contact shadow.
-    t.save();
-    t.shadowColor = 'rgba(0,0,0,0.55)';
-    t.shadowBlur = 10;
-    t.shadowOffsetY = 4;
-    boulderPath(t, rk.x, rk.y, rk.radius, rk.verts);
-    t.fillStyle = '#2c2f2e';
-    t.fill();
-    t.restore();
-
-    // Body, lit from the upper-left.
-    const g = t.createRadialGradient(
-      rk.x - rk.radius * 0.4, rk.y - rk.radius * 0.45, rk.radius * 0.12,
-      rk.x, rk.y, rk.radius * 1.05);
-    g.addColorStop(0, '#6e6f66');
-    g.addColorStop(0.55, '#4c4e49');
-    g.addColorStop(1, '#2b2d2c');
-    boulderPath(t, rk.x, rk.y, rk.radius, rk.verts);
-    t.fillStyle = g;
-    t.fill();
-    t.strokeStyle = 'rgba(0,0,0,0.4)';
-    t.lineWidth = 1;
-    t.stroke();
-
-    // Cracks and moss, clipped inside the boulder.
-    t.save();
-    boulderPath(t, rk.x, rk.y, rk.radius, rk.verts);
-    t.clip();
-
-    t.strokeStyle = 'rgba(0,0,0,0.30)';
-    t.lineWidth = 1;
-    for (let c = 0; c < 2; c++) {
-      const a0 = hash01(rk.x * 3.1 + c * 7.7) * TWO_PI;
-      let cx = rk.x + Math.cos(a0) * rk.radius * 0.55;
-      let cy = rk.y + Math.sin(a0) * rk.radius * 0.55;
-      t.beginPath();
-      t.moveTo(cx, cy);
-      for (let sgm = 0; sgm < 3; sgm++) {
-        cx += (hash01(cx * 1.7 + sgm) * 2 - 1) * rk.radius * 0.35;
-        cy += (hash01(cy * 2.3 + sgm) * 2 - 1) * rk.radius * 0.35;
-        t.lineTo(cx, cy);
+  function sprite(type, dir, frame, look, male) {
+    const key = type + dir + '/' + frame + '/' + look + (male ? 'm' : '');
+    if (sprites[key]) return sprites[key];
+    const t = theme(), n = 29, m = 14;
+    const cv = blank(n, n), c = cv.getContext('2d');
+    const im = c.createImageData(n, n);
+    const ang = (dir / DIRS) * TWO_PI, co = Math.cos(ang), si = Math.sin(ang);
+    const size = look === 'thin' ? 0.82 : look === 'fat' ? 1.2 : 1;
+    const list = parts(type, Math.sin((frame / FRAMES) * TWO_PI), t);
+    // Males have a dark saddle.
+    if (male) list.push(type === 'predator' ? [0, 0, 3.6, 1.1, t.predatorDark] : [-1, 0, 2.5, 1.2, t.preyDark]);
+    const cell = new Array(n * n).fill(null);
+    for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+      const x = ((i - m) * co + (j - m) * si), y = ((j - m) * co - (i - m) * si);
+      for (const p of list) {
+        const dx = (x - p[0] - (p[5] || 0)) / (p[2] + 0.25), dy = (y - p[1] * size) / (p[3] * size + 0.25);
+        if (dx * dx + dy * dy <= 1) cell[j * n + i] = p[4];
       }
-      t.stroke();
     }
-
-    for (let m = 0; m < 3; m++) {
-      const a = hash01(rk.y * 5.3 + m * 3.3) * TWO_PI;
-      const d = rk.radius * (0.3 + 0.5 * hash01(rk.x + m));
-      const mx = rk.x + Math.cos(a) * d;
-      const my = rk.y + Math.sin(a) * d - rk.radius * 0.2;
-      const mg = t.createRadialGradient(mx, my, 0, mx, my, rk.radius * 0.3);
-      mg.addColorStop(0, 'rgba(96,128,66,0.30)');
-      mg.addColorStop(1, 'rgba(96,128,66,0)');
-      t.fillStyle = mg;
-      t.beginPath(); t.arc(mx, my, rk.radius * 0.3, 0, TWO_PI); t.fill();
+    for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+      let col = cell[j * n + i], a = 255;
+      if (!col) {
+        const near = (j > 0 && cell[(j - 1) * n + i]) || (j < n - 1 && cell[(j + 1) * n + i]) ||
+          (i > 0 && cell[j * n + i - 1]) || (i < n - 1 && cell[j * n + i + 1]);
+        if (near) col = t.outline;
+        else if (j > 1 && i > 0 && cell[(j - 2) * n + i - 1]) { col = t.outline; a = 70; } // ground shadow
+        else continue;
+      } else if (look === 'dead') col = col.map((v, k) => (v + t.earth[k] * 2) / 3);
+      const o = (j * n + i) * 4;
+      im.data[o] = col[0]; im.data[o + 1] = col[1]; im.data[o + 2] = col[2]; im.data[o + 3] = a;
     }
-    t.restore();
-
-    // Faint top-left rim light.
-    boulderPath(t, rk.x - rk.radius * 0.08, rk.y - rk.radius * 0.1, rk.radius, rk.verts, 0.85);
-    t.strokeStyle = 'rgba(220,230,210,0.09)';
-    t.lineWidth = 1.5;
-    t.stroke();
+    c.putImageData(im, 0, 0);
+    return (sprites[key] = cv);
   }
 
-  // =====================================================================
-  // LIVE WORLD
-  // =====================================================================
+  // Plants, in letters: o outline, l leaf, h highlight, b berry.
+  const PLANTS = [
+    ['.l.', 'lhl', '.l.'],
+    ['.hl.', 'hlll', 'llol', '.ll.'],
+    ['.hhl.', 'hblll', 'hlllb', 'lblll', '.loo.'],
+    ['..hl.', 'hhlbl', 'blhll', 'llllo', '.obl.'],
+  ];
+  function plantSprite(k) {
+    const key = 'plant' + k;
+    if (sprites[key]) return sprites[key];
+    const t = theme(), rows = PLANTS[k], col = { o: t.shade, l: t.leaf, h: t.leafLight, b: t.berry };
+    const cv = blank(rows[0].length, rows.length), c = cv.getContext('2d');
+    rows.forEach((r, y) => [...r].forEach((ch, x) => {
+      if (!col[ch]) return;
+      c.fillStyle = `rgb(${col[ch].join()})`;
+      c.fillRect(x, y, 1, 1);
+    }));
+    return (sprites[key] = cv);
+  }
 
-  function drawWorld(ctx, world, opts, timeSec) {
-    ctx.drawImage(terrainLayer(world), 0, 0, world.w, world.h);
+  // Draw a sprite centred on a world position, snapped to the art grid.
+  function stamp(c, cv, x, y) {
+    c.drawImage(cv, (Math.round(x / PIX) - (cv.width >> 1)) * PIX, (Math.round(y / PIX) - (cv.height >> 1)) * PIX, cv.width * PIX, cv.height * PIX);
+  }
+  const dirOf = (a) => (Math.round((a / TWO_PI) * DIRS) + DIRS * 4) % DIRS;
 
-    const matureAge = world.cfg.foodMatureAge;
+  function drawAgent(c, a, sexes) {
+    const look = a.energy < CONFIG.hungerSlowEnergy ? 'thin' : a.energy > 2 || a.unborn ? 'fat' : '';
+    const frame = a.speed < 0.2 ? 0 : ((a.gait / TWO_PI) * FRAMES) & (FRAMES - 1);
+    stamp(c, sprite(a.type, dirOf(a.heading), frame, look, sexes && a.sex === 'm'), a.x, a.y);
+  }
+
+  // ---- the live world ------------------------------------------------------
+
+  function drawWorld(c, world, opts) {
+    const t = theme();
+    c.imageSmoothingEnabled = false;
+    c.drawImage(terrainLayer(world), 0, 0, world.w, world.h);
+
     for (const f of world.food) {
-      if (f.active) drawPlant(ctx, f, timeSec, matureAge);
+      if (!f.active) continue;
+      const ripe = f.age >= world.cfg.foodMatureAge;
+      stamp(c, plantSprite(ripe ? 2 + ((f.x | 0) & 1) : f.age > 35 ? 1 : 0), f.x, f.y);
     }
-    for (const hz of world.hazards) drawBogLife(ctx, hz, timeSec);
-    if (world.fx && world.fx.length) drawFx(ctx, world.fx);
-    for (const c of world.corpses) drawCorpse(ctx, c);
-
-    if (opts.showSensors && world.selected && world.selected.alive) {
-      drawVision(ctx, world.selected);
+    for (const k of world.corpses) {
+      c.globalAlpha = Math.min(1, (k.ttl / k.max) * 1.6);
+      stamp(c, sprite(k.type, dirOf(k.heading), 1, 'dead'), k.x, k.y);
     }
-
-    // Prey under predators; the selected animal last so it reads on top. In a
-    // crowded clearing the small fry drop their finest details (legs, eye
-    // glints) — invisible at this size but costly by the hundred; the pinned
-    // animal always keeps full detail.
-    const sel = world.selected;
-    const full = world.agents.length <= 130;
-    for (const a of world.agents) {
-      if (a.alive && a.type === 'prey' && a !== sel) drawCreature(ctx, a, false, timeSec, full);
-    }
-    for (const a of world.agents) {
-      if (a.alive && a.type === 'predator' && a !== sel) drawCreature(ctx, a, false, timeSec, full);
-    }
-    if (sel && sel.alive) {
-      drawCreature(ctx, sel, true, timeSec, true);
-      drawTag(ctx, world, sel);
-    }
-
-    drawMotes(ctx, world, timeSec);
-    drawExtinctions(ctx, world);
-  }
-
-  // Ambient dusk life: slow-drifting pollen and the odd firefly, floating above
-  // the clearing. Purely atmospheric — positions are generated once and drift
-  // with the wall clock, so it lives even while the sim is paused.
-  let motes = null;
-  function drawMotes(ctx, world, timeSec) {
-    if (!motes || motes.w !== world.w || motes.h !== world.h) {
-      const list = [];
-      const n = 46;
+    // Events: a few square specks thrown outward.
+    for (const f of world.fx) {
+      const age = 1 - f.ttl / f.max;
+      c.globalAlpha = 1 - age;
+      c.fillStyle = f.kind === 'kill' ? t.blood : f.kind === 'eat' ? t.cPlant : t.splash;
+      const n = f.kind === 'kill' ? 7 : 4, far = f.kind === 'kill' ? 15 : 8;
       for (let i = 0; i < n; i++) {
-        list.push({
-          x: hash01(i * 1.7) * world.w,
-          y: hash01(i * 3.3 + 1) * world.h,
-          r: 0.5 + hash01(i * 5.1) * 1.1,
-          spd: 3 + hash01(i * 2.2) * 7,
-          drift: 5 + hash01(i * 4.4) * 12,
-          phase: hash01(i * 6.6) * TWO_PI,
-          fly: hash01(i * 9.9) < 0.22, // a fifth are warm fireflies
-        });
-      }
-      motes = { w: world.w, h: world.h, list };
-    }
-    for (const m of motes.list) {
-      const x = ((m.x + timeSec * m.spd) % (world.w + 40)) - 20;
-      const y = m.y + Math.sin(timeSec * 0.5 + m.phase) * m.drift;
-      if (m.fly) {
-        const tw = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(timeSec * 3 + m.phase));
-        ctx.globalAlpha = tw * 0.8;
-        ctx.fillStyle = '#e9d27a';
-        ctx.beginPath(); ctx.arc(x, y, m.r * 1.5, 0, TWO_PI); ctx.fill();
-      } else {
-        ctx.globalAlpha = 0.18 + 0.12 * Math.sin(timeSec * 0.9 + m.phase);
-        ctx.fillStyle = '#cfe0c0';
-        ctx.beginPath(); ctx.arc(x, y, m.r, 0, TWO_PI); ctx.fill();
+        const a = (i / n) * TWO_PI + f.seed * 6, r = 2 + far * age * (0.6 + 0.4 * Math.sin(i * 5 + f.seed * 9));
+        c.fillRect(Math.round((f.x + Math.cos(a) * r) / PIX) * PIX, Math.round((f.y + Math.sin(a) * r) / PIX) * PIX, PIX, PIX);
       }
     }
-    ctx.globalAlpha = 1;
+    c.globalAlpha = 1;
+
+    const sel = world.selected && world.selected.alive ? world.selected : null;
+    if (sel && opts.showSensors) drawVision(c, sel);
+    for (const a of world.agents) if (a.alive && a.type === 'prey') drawAgent(c, a, world.cfg.sexes);
+    for (const a of world.agents) if (a.alive && a.type === 'predator') drawAgent(c, a, world.cfg.sexes);
+    // Night and winter wash over everything but the marker.
+    const dark = world.darkness(), bloom = world.season();
+    if (bloom < 1) { c.globalAlpha = 0.38 * (1 - bloom); c.fillStyle = t.winter; c.fillRect(0, 0, world.w, world.h); }
+    if (dark > 0) { c.globalAlpha = 0.5 * dark; c.fillStyle = t.night; c.fillRect(0, 0, world.w, world.h); }
+    c.globalAlpha = 1;
+    if (sel) drawTrack(c, sel);
+
+    let y = 26;
+    for (const [type, name] of [['predator', 'The predators have died out'], ['prey', 'The prey have died out']]) {
+      if (world.extinct[type] == null) continue;
+      c.font = font(15, true);
+      c.textAlign = 'center';
+      c.strokeStyle = t.ink; c.lineWidth = 4; c.lineJoin = 'round';
+      c.strokeText(name, world.w / 2, y);
+      c.fillStyle = t.track; c.fillText(name, world.w / 2, y);
+      c.textAlign = 'left';
+      y += 22;
+    }
   }
 
-  // Cosmetic event particles: a kill leaves a spray of dark motes and a fading
-  // ring; a forage a tiny green sparkle; a bog crossing a pale splash.
-  function drawFx(ctx, fx) {
-    for (const f of fx) {
-      const t = f.ttl / f.max;      // 1 → 0 as it fades
-      const age = 1 - t;
-      if (f.kind === 'kill') {
-        ctx.globalAlpha = t * 0.6;   // expanding shock ring
-        ctx.strokeStyle = '#e8674b';
-        ctx.lineWidth = 1.4;
-        ctx.beginPath(); ctx.arc(f.x, f.y, 3 + age * 12, 0, TWO_PI); ctx.stroke();
-        ctx.fillStyle = '#7a2418';   // spray
-        for (let k = 0; k < 6; k++) {
-          const a = (k / 6) * TWO_PI + f.seed * 6.28;
-          const d = age * (7 + f.seed * 6);
-          ctx.globalAlpha = t * 0.8;
-          ctx.beginPath();
-          ctx.arc(f.x + Math.cos(a) * d, f.y + Math.sin(a) * d, 1.3 * t + 0.4, 0, TWO_PI);
-          ctx.fill();
-        }
-      } else if (f.kind === 'eat') {
-        ctx.globalAlpha = t * 0.85;
-        ctx.fillStyle = '#c7ef8f';
-        for (let k = 0; k < 3; k++) {
-          const a = (k / 3) * TWO_PI + f.seed * 6.28;
-          const d = age * 5;
-          ctx.beginPath();
-          ctx.arc(f.x + Math.cos(a) * d, f.y - age * 3 + Math.sin(a) * d, 0.9 * t + 0.3, 0, TWO_PI);
-          ctx.fill();
-        }
-      } else { // splash
-        ctx.globalAlpha = t * 0.5;
-        ctx.strokeStyle = '#aecfa6';
-        ctx.lineWidth = 0.8;
-        ctx.beginPath(); ctx.arc(f.x, f.y, 1.5 + age * 6, 0, TWO_PI); ctx.stroke();
+  // The followed animal: corner brackets, with its energy as a bar above.
+  function drawTrack(c, a) {
+    const t = theme(), r = 13, arm = 6;
+    const x = Math.round(a.x / PIX) * PIX, y = Math.round(a.y / PIX) * PIX;
+    const bracket = () => {
+      c.beginPath();
+      for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+        c.moveTo(x + sx * (r - arm), y + sy * r); c.lineTo(x + sx * r, y + sy * r); c.lineTo(x + sx * r, y + sy * (r - arm));
       }
-    }
-    ctx.globalAlpha = 1;
+      c.stroke();
+    };
+    c.lineJoin = 'miter'; c.lineCap = 'square';
+    c.strokeStyle = t.ink; c.lineWidth = 3.6; bracket();
+    c.strokeStyle = t.track; c.lineWidth = 1.5; bracket();
+    c.lineCap = 'butt';
+    const frac = Math.max(0, Math.min(1, a.energy / a.satiated)), by = y - r - 7 < 2 ? y + r + 4 : y - r - 7;
+    c.fillStyle = t.ink; c.fillRect(x - r - 1, by - 1, 2 * r + 2, 5);
+    c.fillStyle = t.track; c.fillRect(x - r, by, 2 * r * frac, 3);
   }
 
-  // Food as a small berry plant: a couple of blades with a berry cluster that
-  // grows in with age, ripens brighter, and sways in a light breeze. Drawn
-  // without save/rotate (there can be a couple hundred on screen) — the gentle
-  // sway is applied as a horizontal offset to the tips instead.
-  function drawPlant(ctx, f, timeSec, matureAge) {
-    const seed = hash01(f.x * 12.9898 + f.y * 78.233);
-    const grow = Math.min(1, 0.4 + 0.6 * (f.age / 60));
-    const ripe = f.age >= matureAge;
-    const s = (2.4 + seed * 1.6) * grow;
-    const sway = Math.sin(timeSec * 1.4 + seed * 6.283 + f.x * 0.02) * s * 0.5;
-    const x = f.x, y = f.y;
-    // Variety: some plants are leafier, some sparser; blade tint varies a little.
-    const blades = seed < 0.30 ? 3 : 2;
-    const berries = ripe ? (seed < 0.4 ? 2 : seed < 0.8 ? 3 : 4) : 2;
-    const tint = 92 + ((seed * 40) | 0);
-
-    // Blades.
-    ctx.strokeStyle = `rgba(${tint},${140 + ((seed * 24) | 0)},76,0.8)`;
-    ctx.lineWidth = 1.05;
-    ctx.beginPath();
-    for (let b = 0; b < blades; b++) {
-      const off = (b - (blades - 1) / 2);
-      const bx = off * 1.2;
-      ctx.moveTo(x + bx, y + 1.5);
-      ctx.quadraticCurveTo(x + bx + off * s * 0.7 + sway, y - s * 1.05,
-        x + bx + off * s * 1.1 + sway, y - s * 1.85);
-    }
-    ctx.stroke();
-
-    // Berry cluster, brighter when ripe; unripe reads as pale sprouts.
-    ctx.fillStyle = ripe ? FOOD_COLOR : '#8bbf63';
-    const br = 1.0 + 0.5 * grow + (ripe ? 0.35 : 0);
-    ctx.beginPath();
-    for (let b = 0; b < berries; b++) {
-      const a = (b / berries) * TWO_PI + seed * 6.28;
-      const d = berries === 1 ? 0 : s * 0.5;
-      ctx.arc(x + Math.cos(a) * d + sway * 0.6, y - s * 1.4 + Math.sin(a) * d * 0.6, br, 0, TWO_PI);
-    }
-    ctx.fill();
-    if (ripe) { // a tiny sheen only on ripe berries
-      ctx.fillStyle = 'rgba(235,255,200,0.75)';
-      ctx.beginPath(); ctx.arc(x + sway * 0.6, y - s * 1.7, 0.5, 0, TWO_PI); ctx.fill();
-    }
-  }
-
-  // The living surface of a bog: drifting ripple rings and rising bubbles.
-  function drawBogLife(ctx, hz, timeSec) {
-    for (let k = 0; k < 2; k++) {
-      const ph = (timeSec * 0.10 + k * 0.5 + hz.seed) % 1;
-      ctx.strokeStyle = `rgba(168,205,160,${0.10 * (1 - ph)})`;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.arc(hz.x, hz.y, hz.radius * (0.2 + 0.75 * ph), 0, TWO_PI);
-      ctx.stroke();
-    }
-    for (let k = 0; k < 3; k++) {
-      const cyc = timeSec * 0.45 + k * 1.71 + hz.seed;
-      const ph = cyc - Math.floor(cyc);
-      const gen = Math.floor(cyc) * 3.17 + k * 11.3 + hz.seed;
-      const ang = hash01(gen) * TWO_PI;
-      const d = hash01(gen + 1) * hz.radius * 0.7;
-      ctx.strokeStyle = `rgba(190,220,180,${0.25 * (1 - ph)})`;
-      ctx.lineWidth = 0.8;
-      ctx.beginPath();
-      ctx.arc(hz.x + Math.cos(ang) * d, hz.y + Math.sin(ang) * d - ph * 2, 0.8 + 1.6 * ph, 0, TWO_PI);
-      ctx.stroke();
-    }
-  }
-
-  function drawCorpse(ctx, c) {
-    const t = c.ttl / c.max;
-    const r = Math.max(2.5, c.radius);
-    ctx.save();
-    ctx.translate(c.x, c.y);
-    ctx.rotate(c.heading);
-    ctx.globalAlpha = 0.5 * t;
-    ctx.fillStyle = c.type === 'predator' ? '#63514a' : '#57635a';
-    ctx.beginPath();
-    ctx.ellipse(0, 0, r * (c.eaten ? 0.8 : 1.25), r * 0.55, 0, 0, TWO_PI);
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(0,0,0,0.4)';
-    ctx.lineWidth = 0.8;
-    ctx.stroke();
-    if (c.eaten) { // scattered remains
-      ctx.fillStyle = 'rgba(30,25,22,0.7)';
-      for (let k = 0; k < 4; k++) {
-        ctx.beginPath();
-        ctx.arc((hash01(c.x + k) - 0.5) * r * 2.4, (hash01(c.y + k) - 0.5) * r * 1.6, 0.8, 0, TWO_PI);
-        ctx.fill();
-      }
-    }
-    ctx.restore();
-    ctx.globalAlpha = 1;
-  }
-
-  function drawCreature(ctx, a, selected, timeSec, full) {
-    if (a.type === 'predator') drawPredator(ctx, a, full);
-    else drawPrey(ctx, a, full);
-    if (selected) {
-      ctx.save();
-      ctx.strokeStyle = 'rgba(233,196,106,0.9)';
-      ctx.lineWidth = 1.6;
-      ctx.setLineDash([5, 4]);
-      ctx.lineDashOffset = -timeSec * 14;
-      ctx.beginPath();
-      ctx.arc(a.x, a.y, a.radius + 8, 0, TWO_PI);
-      ctx.stroke();
-      ctx.restore();
-    }
-  }
-
-  // Predator — a fox seen from above: pointed snout, ears, white-tipped
-  // swishing tail, trotting legs. Lean when starving; amber eye glints while
-  // it's hungry enough to hunt.
-  function drawPredator(ctx, a, full) {
-    const r = a.radius;
-    const hunting = a.energy < a.satiated;
-    const starving = a.energy < CONFIG.hungerSlowEnergy;
-
-    ctx.fillStyle = 'rgba(0,0,0,0.30)';
-    ctx.beginPath();
-    ctx.ellipse(a.x + 1.4, a.y + 2.2, r * 1.6, r * 1.0, a.heading, 0, TWO_PI);
-    ctx.fill();
-
-    ctx.save();
-    ctx.translate(a.x, a.y);
-    ctx.rotate(a.heading);
-    // Lean into a run: a little longer and leaner at speed (purely cosmetic).
-    const sp = a.speed / a.maxSpeed;
-    ctx.scale(1 + sp * 0.13, 1 - sp * 0.05);
-    ctx.lineCap = 'round';
-
-    if (full && a.speed > 0.25) { // trotting legs
-      ctx.strokeStyle = 'rgba(56,30,22,0.9)';
-      ctx.lineWidth = 1.4;
-      for (let side = -1; side <= 1; side += 2) {
-        for (let i = 0; i < 2; i++) {
-          const lx = i === 0 ? r * 0.55 : -r * 0.6;
-          const ph = Math.sin(a.gait + i * Math.PI + (side > 0 ? Math.PI * 0.5 : 0));
-          ctx.beginPath();
-          ctx.moveTo(lx, side * r * 0.45);
-          ctx.lineTo(lx + ph * r * 0.4, side * (r * 0.45 + r * 0.5));
-          ctx.stroke();
-        }
-      }
-    }
-
-    // Bushy tail with a white tip.
-    const wag = Math.sin(a.gait * 0.5) * r * 0.45;
-    ctx.strokeStyle = 'hsl(14, 52%, 34%)';
-    ctx.lineWidth = r * 0.62;
-    ctx.beginPath();
-    ctx.moveTo(-r * 1.0, 0);
-    ctx.quadraticCurveTo(-r * 1.7, wag * 0.6, -r * 2.1, wag);
-    ctx.stroke();
-    ctx.strokeStyle = '#e3dcc9';
-    ctx.lineWidth = r * 0.4;
-    ctx.beginPath();
-    ctx.moveTo(-r * 2.05, wag * 0.95);
-    ctx.lineTo(-r * 2.4, wag * 1.2);
-    ctx.stroke();
-
-    // Body: nose → cheeks → flanks → rump. Solid fill (fast) with a painted-on
-    // highlight instead of a per-frame gradient.
-    ctx.fillStyle = starving ? 'hsl(13, 38%, 38%)' : 'hsl(13, 57%, 42%)';
-    ctx.beginPath();
-    ctx.moveTo(r * 1.75, 0);
-    ctx.quadraticCurveTo(r * 0.9, r * 0.62, r * 0.15, r * 0.72);
-    ctx.quadraticCurveTo(-r * 0.7, r * 0.80, -r * 1.15, r * 0.35);
-    ctx.quadraticCurveTo(-r * 1.4, 0, -r * 1.15, -r * 0.35);
-    ctx.quadraticCurveTo(-r * 0.7, -r * 0.80, r * 0.15, -r * 0.72);
-    ctx.quadraticCurveTo(r * 0.9, -r * 0.62, r * 1.75, 0);
-    ctx.closePath();
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(25,12,8,0.55)';
-    ctx.lineWidth = 0.8;
-    ctx.stroke();
-
-    // Back highlight (upper-left light) + lighter muzzle and chest.
-    ctx.fillStyle = starving ? 'hsla(18,42%,50%,0.34)' : 'hsla(20,62%,55%,0.38)';
-    ctx.beginPath();
-    ctx.ellipse(r * 0.2, -r * 0.28, r * 0.7, r * 0.3, 0, 0, TWO_PI);
-    ctx.fill();
-    ctx.fillStyle = 'rgba(238,222,196,0.26)';
-    ctx.beginPath();
-    ctx.ellipse(r * 1.05, 0, r * 0.55, r * 0.34, 0, 0, TWO_PI);
-    ctx.fill();
-
-    // Lineage saddle along the spine — inherited hue, so families are visible.
-    ctx.strokeStyle = `hsla(${a.hue | 0}, 55%, 58%, 0.75)`;
-    ctx.lineWidth = r * 0.30;
-    ctx.beginPath();
-    ctx.moveTo(-r * 0.85, 0);
-    ctx.quadraticCurveTo(-r * 0.1, -r * 0.12, r * 0.45, 0);
-    ctx.stroke();
-
-    // Ears (both outer triangles in one path).
-    ctx.fillStyle = 'hsl(11, 50%, 30%)';
-    ctx.beginPath();
-    for (let side = -1; side <= 1; side += 2) {
-      ctx.moveTo(r * 0.30, side * r * 0.30);
-      ctx.lineTo(r * 0.62, side * r * 0.95);
-      ctx.lineTo(r * 0.78, side * r * 0.34);
-    }
-    ctx.fill();
-    if (full) { // inner ears
-      ctx.fillStyle = 'rgba(30,14,10,0.65)';
-      ctx.beginPath();
-      for (let side = -1; side <= 1; side += 2) {
-        ctx.moveTo(r * 0.42, side * r * 0.40);
-        ctx.lineTo(r * 0.60, side * r * 0.78);
-        ctx.lineTo(r * 0.68, side * r * 0.40);
-      }
-      ctx.fill();
-    }
-
-    // Eyes (both in one path) with an amber glint while hunting; nose tip.
-    ctx.fillStyle = '#170f0a';
-    ctx.beginPath();
-    ctx.arc(r * 1.02, -r * 0.30, Math.max(0.9, r * 0.15), 0, TWO_PI);
-    ctx.arc(r * 1.02, r * 0.30, Math.max(0.9, r * 0.15), 0, TWO_PI);
-    ctx.arc(r * 1.72, 0, Math.max(0.8, r * 0.14), 0, TWO_PI);
-    ctx.fill();
-    if (full && hunting) {
-      ctx.fillStyle = 'rgba(255,190,90,0.95)';
-      ctx.beginPath();
-      ctx.arc(r * 1.06, -r * 0.27, Math.max(0.4, r * 0.06), 0, TWO_PI);
-      ctx.arc(r * 1.06, r * 0.27, Math.max(0.4, r * 0.06), 0, TWO_PI);
-      ctx.fill();
-    }
-
-    ctx.restore();
-  }
-
-  // Prey — a vole: round body, little ears, thin tail, scurrying legs.
-  function drawPrey(ctx, a, full) {
-    const r = a.radius;
-    const starving = a.energy < CONFIG.hungerSlowEnergy;
-
-    ctx.fillStyle = 'rgba(0,0,0,0.28)';
-    ctx.beginPath();
-    ctx.ellipse(a.x + 1.1, a.y + 1.8, r * 1.3, r * 0.95, a.heading, 0, TWO_PI);
-    ctx.fill();
-
-    ctx.save();
-    ctx.translate(a.x, a.y);
-    ctx.rotate(a.heading);
-    const sp = a.speed / a.maxSpeed;
-    ctx.scale(1 + sp * 0.13, 1 - sp * 0.05); // lean into a scurry
-    ctx.lineCap = 'round';
-
-    if (full && a.speed > 0.2) { // scurrying legs (all six in one path)
-      ctx.strokeStyle = 'rgba(24,36,28,0.85)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      for (let side = -1; side <= 1; side += 2) {
-        for (let i = 0; i < 3; i++) {
-          const lx = (i - 1) * r * 0.55;
-          const ph = Math.sin(a.gait * 1.15 + i * 2.1 + (side > 0 ? Math.PI : 0));
-          ctx.moveTo(lx, side * r * 0.55);
-          ctx.lineTo(lx + ph * r * 0.32, side * r * 0.95);
-        }
-      }
-      ctx.stroke();
-    }
-
-    // Thin tail.
-    const wag = Math.sin(a.gait * 0.6) * r * 0.25;
-    ctx.strokeStyle = 'rgba(146,124,116,0.85)';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(-r * 1.05, 0);
-    ctx.quadraticCurveTo(-r * 1.5, wag, -r * 1.9, wag * 1.7);
-    ctx.stroke();
-
-    // Body — solid fill with a painted highlight (no per-frame gradient).
-    ctx.fillStyle = starving ? 'hsl(162, 19%, 39%)' : 'hsl(162, 28%, 43%)';
-    ctx.beginPath();
-    ctx.ellipse(0, 0, r * 1.18, r * 0.88, 0, 0, TWO_PI);
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(12,22,16,0.5)';
-    ctx.lineWidth = 0.7;
-    ctx.stroke();
-    ctx.fillStyle = starving ? 'hsla(158,22%,52%,0.32)' : 'hsla(158,30%,57%,0.38)';
-    ctx.beginPath();
-    ctx.ellipse(r * 0.05, -r * 0.28, r * 0.7, r * 0.34, 0, 0, TWO_PI);
-    ctx.fill();
-
-    // Ears (both) then head, in as few fills as possible.
-    ctx.fillStyle = 'hsl(163, 24%, 36%)';
-    ctx.beginPath();
-    ctx.arc(r * 0.72, -r * 0.44, r * 0.22, 0, TWO_PI);
-    ctx.arc(r * 0.72, r * 0.44, r * 0.22, 0, TWO_PI);
-    ctx.fill();
-    ctx.fillStyle = 'hsl(161, 26%, 47%)';
-    ctx.beginPath();
-    ctx.arc(r * 0.95, 0, r * 0.5, 0, TWO_PI);
-    ctx.fill();
-    if (full) { // inner ears
-      ctx.fillStyle = 'rgba(220,180,180,0.4)';
-      ctx.beginPath();
-      ctx.arc(r * 0.72, -r * 0.44, r * 0.10, 0, TWO_PI);
-      ctx.arc(r * 0.72, r * 0.44, r * 0.10, 0, TWO_PI);
-      ctx.fill();
-    }
-
-    // Lineage stripe along the back.
-    ctx.strokeStyle = `hsla(${a.hue | 0}, 50%, 62%, 0.8)`;
-    ctx.lineWidth = r * 0.26;
-    ctx.beginPath();
-    ctx.moveTo(-r * 0.75, 0);
-    ctx.quadraticCurveTo(0, -r * 0.14, r * 0.45, 0);
-    ctx.stroke();
-
-    // Eyes (both) + nose in one fill.
-    ctx.fillStyle = '#0d120e';
-    ctx.beginPath();
-    ctx.arc(r * 1.1, -r * 0.22, Math.max(0.8, r * 0.13), 0, TWO_PI);
-    ctx.arc(r * 1.1, r * 0.22, Math.max(0.8, r * 0.13), 0, TWO_PI);
-    ctx.arc(r * 1.42, 0, Math.max(0.6, r * 0.1), 0, TWO_PI);
-    ctx.fill();
-
-    ctx.restore();
-  }
-
-  function drawTag(ctx, world, a) {
-    const label = `${a.type} #${a.id}`;
-    ctx.font = '11px system-ui, sans-serif';
-    const tw = ctx.measureText(label).width;
-    const bw = Math.max(tw, 44) + 12, bh = 24;
-    let x = a.x - bw / 2;
-    x = Math.max(4, Math.min(world.w - bw - 4, x));
-    let y = a.y - a.radius - bh - 10;
-    if (y < 4) y = a.y + a.radius + 10; // flip below near the top edge
-
-    rr(ctx, x, y, bw, bh, 5);
-    ctx.fillStyle = 'rgba(10,14,10,0.85)';
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(233,196,106,0.4)';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-    ctx.fillStyle = '#e9c46a';
-    ctx.fillText(label, x + 6, y + 11);
-
-    // Energy bar — how full the belly is, out of a satiated one.
-    const frac = Math.max(0, Math.min(1, a.energy / a.satiated));
-    ctx.fillStyle = 'rgba(255,255,255,0.14)';
-    ctx.fillRect(x + 6, y + 16, bw - 12, 3);
-    ctx.fillStyle = `hsl(${(10 + 115 * frac) | 0}, 70%, 55%)`;
-    ctx.fillRect(x + 6, y + 16, (bw - 12) * frac, 3);
-  }
-
-  // The selected agent's field of view: a faint cone with sector dividers, plus
-  // a colored ray to the strongest thing it senses in each sector/channel.
-  function drawVision(ctx, a) {
-    const s = a.sensors;
+  function drawVision(c, a) {
+    const s = a.sensors, t = theme();
     if (!s) return;
-
-    ctx.save();
-    ctx.translate(a.x, a.y);
-    ctx.rotate(a.heading);
-    ctx.beginPath();
-    ctx.moveTo(0, 0);
-    ctx.arc(0, 0, s.range, -s.half, s.half);
-    ctx.closePath();
-    ctx.fillStyle = 'rgba(255,255,255,0.035)';
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(255,255,255,0.08)';
-    ctx.lineWidth = 1;
-    for (let k = 0; k <= s.sectors; k++) {
-      const ang = -s.half + k * s.sectorW;
-      ctx.beginPath();
-      ctx.moveTo(0, 0);
-      ctx.lineTo(Math.cos(ang) * s.range, Math.sin(ang) * s.range);
-      ctx.stroke();
-    }
-    ctx.beginPath();
-    ctx.arc(0, 0, s.range, -s.half, s.half);
-    ctx.stroke();
-    ctx.restore();
-
-    for (let idx = 0; idx < s.hits.length; idx++) {
-      const hit = s.hits[idx];
-      if (!hit) continue;
-      const c = idx % s.chans;
-      const inten = s.vals[idx];
-      const dim = c === 3 ? 0.55 : 1; // obstacle rays kept quieter
-      ctx.beginPath();
-      ctx.moveTo(a.x, a.y);
-      ctx.lineTo(hit.x, hit.y);
-      ctx.strokeStyle = CHAN[c];
-      ctx.globalAlpha = (0.30 + 0.6 * inten) * dim;
-      ctx.lineWidth = 1 + 2 * inten;
-      ctx.stroke();
-      ctx.globalAlpha = 1;
-      ctx.beginPath();
-      ctx.arc(hit.x, hit.y, c === 3 ? 2.4 : 3.5, 0, TWO_PI);
-      ctx.fillStyle = CHAN[c];
-      ctx.globalAlpha = dim;
-      ctx.fill();
-      ctx.globalAlpha = 1;
-    }
-  }
-
-  function drawExtinctions(ctx, world) {
-    const msgs = [];
-    if (world.extinct.predator != null) {
-      msgs.push({ text: 'Predators died out · step ' + world.extinct.predator.toLocaleString(), color: PRED_COLOR });
-    }
-    if (world.extinct.prey != null) {
-      msgs.push({ text: 'Prey died out · step ' + world.extinct.prey.toLocaleString(), color: PREY_COLOR });
-    }
-    let y = 12;
-    ctx.font = '12px system-ui, sans-serif';
-    for (const m of msgs) {
-      const tw = ctx.measureText(m.text).width;
-      const bw = tw + 34, bh = 24;
-      const x = (world.w - bw) / 2;
-      rr(ctx, x, y, bw, bh, 12);
-      ctx.fillStyle = 'rgba(8,12,9,0.85)';
-      ctx.fill();
-      ctx.strokeStyle = m.color;
-      ctx.globalAlpha = 0.6;
-      ctx.stroke();
-      ctx.globalAlpha = 1;
-      ctx.fillStyle = m.color;
-      ctx.fillText('☠', x + 10, y + 16);
-      ctx.fillStyle = '#dce4d6';
-      ctx.fillText(m.text, x + 24, y + 16);
-      y += bh + 8;
-    }
-  }
-
-  // =====================================================================
-  // NEURAL NETWORK  (live activations = "which neurons are firing")
-  // =====================================================================
-
-  // Map an activation to a fill colour: 0 = dark, +1 = warm yellow (excited),
-  // -1 = cool blue (inhibited).
-  function actColor(a) {
-    const mix = (t, r0, g0, b0, r1, g1, b1) =>
-      `rgb(${(r0 + (r1 - r0) * t) | 0},${(g0 + (g1 - g0) * t) | 0},${(b0 + (b1 - b0) * t) | 0})`;
-    if (a >= 0) return mix(Math.min(1, a), 26, 32, 26, 255, 224, 74);
-    return mix(Math.min(1, -a), 26, 32, 26, 74, 150, 255);
-  }
-
-  function evenPositions(n, H, padY, x) {
-    const pos = [];
-    const gap = (H - padY * 2) / Math.max(1, n - 1);
-    for (let i = 0; i < n; i++) pos.push({ x, y: n === 1 ? H / 2 : padY + i * gap });
-    return pos;
-  }
-
-  // Input nodes are grouped: one cluster of channels per vision sector (with a
-  // small gap between sectors), then the scalar body/danger senses at the bottom.
-  function inputPositions(n, H, padY, x, chans) {
-    const visionCount = n - SCALAR_LABELS.length;
-    let cursor = 0;
-    const raw = [];
-    for (let i = 0; i < n; i++) {
-      if (i > 0) {
-        if (i === visionCount) cursor += 1.3;                    // gap before the scalar senses
-        else if (i < visionCount && i % chans === 0) cursor += 0.7; // gap between sectors
+    c.save();
+    c.translate(a.x, a.y);
+    c.rotate(a.heading);
+    c.beginPath(); c.moveTo(0, 0); c.arc(0, 0, s.range, -s.half, s.half); c.closePath();
+    c.fillStyle = t.track; c.globalAlpha = 0.09; c.fill();
+    c.restore();
+    c.globalAlpha = 1;
+    for (let i = 0; i < s.vals.length; i++) {
+      const v = s.vals[i], ch = i % s.chans;
+      if (!v || ch === 3) continue;
+      // A dotted sight line of art pixels, denser for a stronger sighting.
+      c.fillStyle = ch === 0 ? t.blood : ch === 1 ? t.track : t.ink;
+      c.globalAlpha = ch === 2 ? 0.45 : 0.9;
+      const dx = s.hx[i] - a.x, dy = s.hy[i] - a.y, len = Math.hypot(dx, dy), gap = 10 - 6 * v;
+      for (let k = 12; k < len - 5; k += gap) {
+        c.fillRect(Math.round((a.x + (dx * k) / len) / PIX) * PIX, Math.round((a.y + (dy * k) / len) / PIX) * PIX, PIX, PIX);
       }
-      raw.push(cursor);
-      cursor += 1;
     }
-    const span = raw[n - 1] || 1;
-    return raw.map((r) => ({ x, y: padY + (r / span) * (H - padY * 2) }));
+    c.globalAlpha = 1;
   }
 
-  function drawNet(ctx, agent, W, H) {
-    ctx.clearRect(0, 0, W, H);
-    ctx.fillStyle = '#0d130e';
-    ctx.fillRect(0, 0, W, H);
+  // A still map for the world chooser. `land` needs rocks, hazards, landSeed.
+  const stills = new Map();
+  function drawStill(c, key, land, agents, W, H) {
+    let cv = stills.get(key);
+    if (!cv) {
+      if (stills.size > 12) stills.clear();
+      stills.set(key, (cv = paintLand(land, CONFIG.width, CONFIG.height)));
+    }
+    c.save();
+    c.scale(W / CONFIG.width, H / CONFIG.height);
+    c.imageSmoothingEnabled = false;
+    c.drawImage(cv, 0, 0, CONFIG.width, CONFIG.height);
+    for (const f of land.food || []) if (f.active !== false) stamp(c, plantSprite((f.x | 0) & 1 ? 2 : 3), f.x, f.y);
+    for (const a of agents) stamp(c, sprite(a.type, dirOf(a.heading || 0), 0, ''), a.x, a.y);
+    c.restore();
+  }
 
+  // ---- the brain -----------------------------------------------------------
+
+  const SENSES = ['hunger', 'fullness', 'speed', 'in marsh', 'threat',
+    'meal side', 'meal ahead', 'meal closing', 'threat side', 'threat ahead', 'threat closing',
+    'last turn', 'in cover', 'thirst', 'water side', 'water ahead', 'water near', 'darkness', 'tired',
+    'mate side', 'mate ahead', 'mate near'];
+
+  function drawNet(c, agent, W, H) {
+    const t = theme();
+    c.clearRect(0, 0, W, H);
     if (!agent) {
-      ctx.fillStyle = '#66755f';
-      ctx.font = '13px system-ui, sans-serif';
-      ctx.fillText('Click an animal to inspect its brain', 16, H / 2);
+      c.fillStyle = t.label; c.font = font(14);
+      c.fillText('Click an animal on the map to follow it.', 0, H / 2);
       return;
     }
-
-    const brain = agent.brain;
-    const acts = brain.activations;
-    const nLayers = acts.length;
-    const chans = CONFIG.visionChannels;
-    const leftPad = 46, rightPad = 82, padY = 14;
-    const colGap = (W - leftPad - rightPad) / (nLayers - 1);
-
-    const pos = acts.map((layer, li) => {
-      const x = leftPad + li * colGap;
-      return li === 0
-        ? inputPositions(layer.length, H, padY, x, chans)
-        : evenPositions(layer.length, H, padY, x);
+    const b = agent.brain, acts = b.activations, g = b.geom;
+    const left = 84, right = 64, top = 8, bottom = 8;
+    const chans = CONFIG.visionChannels, seen = CONFIG.visionSectors * chans;
+    const X = (l) => left + (l * (W - left - right)) / 3;
+    // Inputs sit in groups: one per vision sector, then the named senses.
+    const pos = acts.map((layer, l) => {
+      const raw = [];
+      let y = 0;
+      for (let i = 0; i < layer.length; i++) {
+        if (l === 0 && i > 0) {
+          if (i < seen) y += i % chans === 0 ? 0.85 : 0.5;
+          else y += i === seen ? 1.8 : 1.12;
+        } else if (i > 0) y += 1;
+        raw.push(y);
+      }
+      const span = y || 1;
+      const pad = l === 0 ? 0 : l === 3 ? H * 0.36 : H * 0.04;
+      return raw.map((r) => top + pad + (r / span) * (H - top - bottom - 2 * pad));
     });
 
-    // ---- edges: alpha scales with weight AND with the firing of the source
-    // node, so active signal pathways light up ----
-    for (let l = 0; l < brain.weights.length; l++) {
-      const w = brain.weights[l];
-      const src = acts[l];
-      for (let o = 0; o < w.length; o++) {
-        const row = w[o];
-        for (let i = 0; i < row.length; i++) {
-          const wt = row[i];
-          const mag = Math.min(1, Math.abs(wt) / 2.5);
-          if (mag < 0.05) continue;
-          const active = 0.12 + 0.88 * Math.min(1, Math.abs(src[i]));
-          const alpha = mag * active * 0.9;
-          ctx.beginPath();
-          ctx.moveTo(pos[l][i].x, pos[l][i].y);
-          ctx.lineTo(pos[l + 1][o].x, pos[l + 1][o].y);
-          ctx.strokeStyle = wt >= 0
-            ? `rgba(90,170,255,${alpha})`
-            : `rgba(255,110,110,${alpha})`;
-          ctx.lineWidth = 0.5 + mag * 1.7;
-          ctx.stroke();
-        }
+    const link = (w, src, x0, y0, x1, y1) => {
+      const mag = Math.min(1, Math.abs(w) / 2);
+      const alpha = mag * (0.06 + 0.94 * Math.min(1, Math.abs(src)));
+      if (alpha < 0.06) return;
+      c.globalAlpha = alpha * 0.8;
+      c.strokeStyle = w >= 0 ? t.excite : t.inhibit;
+      c.lineWidth = 0.4 + mag * 1.3;
+      c.beginPath(); c.moveTo(x0, y0); c.lineTo(x1, y1); c.stroke();
+    };
+    let k = g.w1;
+    for (let o = 0; o < g.n1; o++, k++) for (let i = 0; i < g.ni; i++) link(b.w[k++], acts[0][i], X(0), pos[0][i], X(1), pos[1][o]);
+    k = g.w2;
+    for (let o = 0; o < g.n2; o++) {
+      for (let i = 0; i < g.n1; i++) link(b.w[k++], acts[1][i], X(1), pos[1][i], X(2), pos[2][o]);
+      // The memory loop: an arc whose strength is the neuron's link to itself.
+      const self = b.w[k + o], mag = Math.min(1, Math.abs(self) / 2);
+      c.globalAlpha = 0.15 + 0.7 * mag * Math.abs(b.mem[o]);
+      c.strokeStyle = self >= 0 ? t.excite : t.inhibit; c.lineWidth = 1.2;
+      c.beginPath(); c.arc(X(2), pos[2][o] - 6, 4.5, 0, TWO_PI); c.stroke();
+      k += g.n2 + 1;
+    }
+    k = g.w3;
+    for (let o = 0; o < g.no; o++, k++) for (let i = 0; i < g.n2; i++) link(b.w[k++], acts[2][i], X(2), pos[2][i], X(3), pos[3][o]);
+
+    c.globalAlpha = 1;
+    for (let l = 0; l < 4; l++) {
+      for (let i = 0; i < acts[l].length; i++) {
+        const v = acts[l][i], r = l === 0 ? 2.6 : l === 3 ? 6 : 4;
+        c.beginPath(); c.arc(X(l), pos[l][i], r, 0, TWO_PI);
+        c.fillStyle = t.rest; c.fill();
+        c.globalAlpha = Math.min(1, Math.abs(v));
+        c.fillStyle = v >= 0 ? t.excite : t.inhibit; c.fill();
+        c.globalAlpha = 1;
+        c.strokeStyle = l === 0 && i < seen ? t.chan[i % chans] : t.link;
+        c.lineWidth = 1; c.stroke();
       }
     }
 
-    // ---- nodes ----
-    const visionCount = acts[0].length - SCALAR_LABELS.length; // sectors * channels
-    ctx.font = '10px system-ui, sans-serif';
-    ctx.textBaseline = 'middle';
-
-    for (let l = 0; l < nLayers; l++) {
-      const layer = acts[l];
-      for (let i = 0; i < layer.length; i++) {
-        const p = pos[l][i];
-        const a = layer[i];
-        const col = actColor(a);
-        const mag = Math.min(1, Math.abs(a));
-
-        // Cheap halo for firing nodes instead of per-node shadowBlur.
-        if (mag > 0.15) {
-          ctx.globalAlpha = 0.28 * mag;
-          ctx.fillStyle = col;
-          ctx.beginPath();
-          ctx.arc(p.x, p.y, 4.5 + mag * 6, 0, TWO_PI);
-          ctx.fill();
-          ctx.globalAlpha = 1;
-        }
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, 4.5, 0, TWO_PI);
-        ctx.fillStyle = col;
-        ctx.fill();
-
-        // ring: input channel colours make the vision structure readable
-        let ring = 'rgba(255,255,255,0.28)';
-        if (l === 0) {
-          ring = i < visionCount
-            ? CHAN[i % chans]
-            : (SCALAR_RING[i - visionCount] || 'rgba(255,255,255,0.5)');
-        }
-        ctx.strokeStyle = ring;
-        ctx.lineWidth = l === 0 ? 1.8 : 1;
-        ctx.stroke();
-      }
+    c.fillStyle = t.label; c.font = font(11); c.textBaseline = 'middle'; c.textAlign = 'right';
+    for (let s = 0; s < CONFIG.visionSectors; s++) {
+      const name = s === 0 ? 'sees left' : s === (CONFIG.visionSectors - 1) / 2 ? 'sees ahead' : s === CONFIG.visionSectors - 1 ? 'sees right' : '';
+      const y = (pos[0][s * chans + 1] + pos[0][s * chans + 2]) / 2;
+      if (name) c.fillText(name, X(0) - 7, y);
     }
-
-    // ---- input labels ----
-    ctx.fillStyle = '#8c9c88';
-    ctx.textAlign = 'right';
-    const sectors = visionCount / chans;
-    for (let s = 0; s < sectors; s++) {
-      const y = (pos[0][s * chans + 1].y + pos[0][s * chans + 2].y) / 2;
-      ctx.fillText('sec ' + (s + 1), pos[0][0].x - 12, y);
-    }
-    for (let k = 0; k < SCALAR_LABELS.length; k++) {
-      const idx = visionCount + k;
-      if (idx >= pos[0].length) break;
-      ctx.fillStyle = SCALAR_RING[k];
-      ctx.fillText(SCALAR_LABELS[k], pos[0][idx].x - 12, pos[0][idx].y);
-    }
-
-    // ---- output labels with live values ----
-    const out = acts[nLayers - 1];
-    const outPos = pos[nLayers - 1];
-    ctx.textAlign = 'left';
-    ctx.fillStyle = '#cdd8c6';
-    const steer = out[0];
-    const throttle = (out[1] + 1) / 2;
-    const steerTxt = steer < -0.05 ? '◄ ' : steer > 0.05 ? '► ' : '• ';
-    ctx.fillText(steerTxt + 'steer ' + steer.toFixed(2), outPos[0].x + 11, outPos[0].y);
-    ctx.fillText('speed ' + throttle.toFixed(2), outPos[1].x + 11, outPos[1].y);
-
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'alphabetic';
+    SENSES.forEach((n, i) => c.fillText(n, X(0) - 7, pos[0][seen + i]));
+    c.textAlign = 'left'; c.fillStyle = t.text; c.font = font(13);
+    const turn = acts[3][0];
+    c.fillText(turn < -0.1 ? 'turn left' : turn > 0.1 ? 'turn right' : 'straight', X(3) + 10, pos[3][0]);
+    const go = Math.max(0, Math.min(100, Math.round(50 * (acts[3][1] + 1))));
+    c.fillText('run ' + go + '%', X(3) + 10, pos[3][1]);
+    c.textBaseline = 'alphabetic';
   }
 
-  // =====================================================================
-  // POPULATION CHART  (predators / prey / food over the whole run)
-  // =====================================================================
+  // ---- charts --------------------------------------------------------------
 
-  function drawChart(ctx, world, W, H) {
-    ctx.clearRect(0, 0, W, H);
-    ctx.fillStyle = '#0d130e';
-    ctx.fillRect(0, 0, W, H);
-    ctx.font = '10px system-ui, sans-serif';
-
-    const history = world.history;
-    if (history.length < 2) {
-      ctx.fillStyle = '#66755f';
-      ctx.font = '13px system-ui, sans-serif';
-      ctx.fillText('Population history builds as the world runs…', 12, H / 2);
-      return;
+  // series: [{ name, color, values, unit? }]; xs: matching x values.
+  function drawLines(c, W, H, xs, series, xName, empty) {
+    const t = theme();
+    c.clearRect(0, 0, W, H);
+    c.font = font(12);
+    if (xs.length < 2) { c.fillStyle = t.label; c.fillText(empty, 0, H / 2); return; }
+    let max = 1;
+    for (const s of series) for (const v of s.values) if (v > max) max = v;
+    const step = niceStep(max);
+    max = Math.ceil(max / step) * step;
+    const L = 30, R = 64, top = 8, B = 20;
+    const x0 = xs[0], x1 = xs[xs.length - 1];
+    const X = (v) => L + ((v - x0) / Math.max(1, x1 - x0)) * (W - L - R);
+    const Y = (v) => top + (1 - v / max) * (H - top - B);
+    c.textBaseline = 'middle'; c.textAlign = 'right';
+    for (let v = 0; v <= max + 1e-9; v += step) {
+      c.strokeStyle = t.grid; c.lineWidth = 1;
+      c.beginPath(); c.moveTo(L, Y(v)); c.lineTo(W - R, Y(v)); c.stroke();
+      c.fillStyle = t.label; c.fillText(String(+v.toFixed(2)), L - 6, Y(v));
     }
-
-    let maxV = 10;
-    for (const s of history) maxV = Math.max(maxV, s.prey, s.pred, s.food);
-    const padL = 8, padR = 8, padT = 8, padB = 15;
-    const plotW = W - padL - padR;
-    const plotH = H - padT - padB;
-    const n = history.length;
-    const X = (i) => padL + (i / (n - 1)) * plotW;
-    const Y = (v) => padT + plotH - (v / maxV) * plotH;
-
-    ctx.strokeStyle = 'rgba(190,220,180,0.07)';
-    ctx.lineWidth = 1;
-    for (const fr of [0.5, 1]) {
-      const y = Y(maxV * fr);
-      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+    c.textAlign = 'left';
+    const labels = [];
+    for (const s of series) {
+      c.strokeStyle = s.color; c.lineWidth = 2; c.lineJoin = 'round';
+      c.beginPath();
+      s.values.forEach((v, i) => c[i ? 'lineTo' : 'moveTo'](X(xs[i]), Y(v)));
+      c.stroke();
+      labels.push({ y: Y(s.values[s.values.length - 1]), s });
     }
-
-    const area = (key, color, alpha) => {
-      ctx.beginPath();
-      ctx.moveTo(X(0), Y(history[0][key]));
-      for (let i = 1; i < n; i++) ctx.lineTo(X(i), Y(history[i][key]));
-      ctx.lineTo(X(n - 1), padT + plotH);
-      ctx.lineTo(X(0), padT + plotH);
-      ctx.closePath();
-      ctx.fillStyle = withAlpha(color, alpha);
-      ctx.fill();
-    };
-    const line = (key, color, width, alpha) => {
-      ctx.beginPath();
-      for (let i = 0; i < n; i++) {
-        const x = X(i), y = Y(history[i][key]);
-        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-      }
-      ctx.strokeStyle = color;
-      ctx.globalAlpha = alpha;
-      ctx.lineWidth = width;
-      ctx.stroke();
-      ctx.globalAlpha = 1;
-    };
-
-    area('prey', PREY_COLOR, 0.08);
-    area('pred', PRED_COLOR, 0.08);
-    line('food', FOOD_COLOR, 1.1, 0.5); // faint — food is the backdrop resource
-    line('prey', PREY_COLOR, 1.7, 1);
-    line('pred', PRED_COLOR, 1.7, 1);
-
-    // Extinction markers.
-    const t0 = history[0].t, t1 = history[n - 1].t;
-    for (const [type, color] of [['predator', PRED_COLOR], ['prey', PREY_COLOR]]) {
-      const t = world.extinct[type];
-      if (t == null || t < t0 || t > t1) continue;
-      const x = padL + ((t - t0) / Math.max(1, t1 - t0)) * plotW;
-      ctx.setLineDash([3, 3]);
-      ctx.strokeStyle = withAlpha(color, 0.6);
-      ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + plotH); ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.fillStyle = color;
-      ctx.fillText('☠', x - 3, padT + 9);
+    // Label each line at its end, nudged apart so they never overlap.
+    labels.sort((a, b) => a.y - b.y);
+    for (let i = 1; i < labels.length; i++) labels[i].y = Math.max(labels[i].y, labels[i - 1].y + 14);
+    const over = labels.length ? labels[labels.length - 1].y - (H - B) : 0;
+    for (const l of labels) {
+      if (over > 0) l.y -= over;
+      c.fillStyle = l.s.color; c.font = font(12, true);
+      c.fillText(l.s.name, W - R + 6, l.y);
     }
-
-    // Scale, time axis, and live read-out.
-    ctx.fillStyle = '#8c9c88';
-    ctx.fillText(String(maxV), padL + 2, padT + 8);
-    ctx.fillText('step ' + t0.toLocaleString(), padL, H - 4);
-    ctx.textAlign = 'right';
-    ctx.fillText('step ' + t1.toLocaleString(), W - padR, H - 4);
-    const last = history[n - 1];
-    ctx.fillStyle = PRED_COLOR;
-    ctx.fillText(last.pred + ' pred', W - padR, padT + 8);
-    ctx.fillStyle = PREY_COLOR;
-    ctx.fillText(last.prey + ' prey', W - padR, padT + 18);
-    ctx.fillStyle = FOOD_COLOR;
-    ctx.fillText(last.food + ' food', W - padR, padT + 28);
-    ctx.textAlign = 'left';
+    c.textBaseline = 'alphabetic'; c.font = font(12); c.fillStyle = t.label;
+    c.fillText(xName + ' ' + x0.toLocaleString(), L, H - 3);
+    c.textAlign = 'right'; c.fillText(x1.toLocaleString(), W - R, H - 3); c.textAlign = 'left';
+  }
+  function niceStep(max) {
+    const raw = max / 4, p = Math.pow(10, Math.floor(Math.log10(raw))), m = raw / p;
+    return (m > 5 ? 10 : m > 2 ? 5 : m > 1 ? 2 : 1) * p;
   }
 
-  global.Viz = { drawWorld, drawNet, drawChart };
+  function smooth(list, key, half) {
+    return list.map((_, i) => {
+      let n = 0, sum = 0;
+      for (let j = Math.max(0, i - half); j <= Math.min(list.length - 1, i + half); j++) { sum += list[j][key]; n++; }
+      return sum / n;
+    });
+  }
+
+  function drawChart(c, world, W, H, kind) {
+    const t = theme(), h = world.history, xs = h.map((s) => s.t);
+    const empty = 'The chart fills in as the world runs.';
+    if (kind === 'skill') {
+      const half = Math.max(3, Math.round(h.length / 24));
+      drawLines(c, W, H, xs, [
+        { name: 'Meals', color: t.cPrey, values: smooth(h, 'forage', half) },
+        { name: 'Catches', color: t.cPred, values: smooth(h, 'hunt', half) },
+      ], 'step', empty);
+    } else {
+      drawLines(c, W, H, xs, [
+        { name: 'Plants', color: t.cPlant, values: h.map((s) => s.food) },
+        { name: 'Prey', color: t.cPrey, values: h.map((s) => s.prey) },
+        { name: 'Predators', color: t.cPred, values: h.map((s) => s.pred) },
+      ], 'step', empty);
+    }
+  }
+
+  function drawTraining(c, log, gamesPerRound, W, H) {
+    const t = theme(), half = Math.max(1, Math.round(log.length / 30));
+    drawLines(c, W, H, log.map((_, i) => (i + 1) * gamesPerRound), [
+      { name: 'Meals', color: t.cPrey, values: smooth(log, 'meals', half) },
+      { name: 'Catches', color: t.cPred, values: smooth(log, 'kills', half) },
+    ], 'game', 'The chart starts after two rounds.');
+  }
+
+  global.Viz = { drawWorld, drawStill, drawNet, drawChart, drawTraining };
 })(window);

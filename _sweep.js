@@ -3,12 +3,12 @@
 const fs = require('fs');
 const path = require('path');
 global.window = global;
-for (const f of ['nn.js', 'agent.js', 'world.js', 'pretrained.js']) {
+for (const f of ['nn.js', 'agent.js', 'terrain.js', 'rules.js', 'world.js', 'pretrained.js']) {
   (0, eval)(fs.readFileSync(path.join(__dirname, 'js', f), 'utf8'));
 }
 const BASE = JSON.parse(JSON.stringify(CONFIG));
 
-const RUNS = 4, STEPS = 40000;
+const RUNS = +(process.env.RUNS || 4), STEPS = +(process.env.STEPS || 40000);
 
 function trial(ovr, mode) {
   let both = 0, preyAliveEnd = 0, predSurv = 0, preySum = 0, predSum = 0;
