@@ -8,7 +8,13 @@ runs its own small neural network and nothing is scripted. Open `index.html`.
 The first screen lists your saved worlds. **Continue** one exactly where it
 stopped, or make a **new world**: pick a map seed, whether brains start trained,
 random or taken from another of your worlds, and tune the rules. Worlds autosave
-in this browser (IndexedDB). Use Export and Import to move one between browsers.
+in this browser (IndexedDB).
+
+**Save file** writes a world to a `.pnpworld` file anyone can open with **Open save
+file** or by dropping it on the page. With cloud saves set up
+([cloud/SETUP.md](cloud/SETUP.md)), an account keeps your worlds in step across
+machines, and **Share** makes a link that gives people their own copy. If two
+machines change the same world, both versions are kept.
 
 **Quick simulate** runs without drawing anything, in two ways:
 
@@ -73,7 +79,12 @@ and near water. A seed always makes the same land.
 | `js/world.js` | the simulation, and saving and restoring it |
 | `js/trainer.js` | training games |
 | `js/viz.js` | all drawing |
-| `js/store.js` | saved worlds |
+| `js/store.js` | worlds saved in this browser |
+| `js/savefile.js` | save files: packing, and checking files from strangers |
+| `js/config.js` | address of the cloud project, blank for none |
+| `js/cloud.js` | accounts, cloud files and share links |
+| `js/sync.js` | keeping this browser and the account in step |
+| `cloud/` | database and access rules, setup guide, live security check |
 | `js/main.js` | screens and controls |
 | `js/pretrained.js` | trained brains, generated |
 
@@ -81,6 +92,8 @@ Node tools, no dependencies:
 
 ```
 node _test.js      # checks
+node _testsave.js  # save-file checks, including hostile files
+node cloud/check.js  # attack your real cloud project's access rules
 node _train.js     # evolve js/pretrained.js on every core (RESUME=1 to continue)
 node _probe.js     # ecology health and skill over many worlds
 ```

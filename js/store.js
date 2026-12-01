@@ -2,8 +2,8 @@
  * store.js — saved worlds, kept in this browser (IndexedDB).
  *
  * Each world has a small card (name, counts, thumbnail: what the list needs)
- * and a body (the full state), written together so they can't disagree. Worlds
- * can also leave as a JSON file, which is the way to move one between browsers.
+ * and a body (the full state), written together so they can't disagree. A world
+ * that is only in the cloud so far has a card and a null body.
  */
 (function (global) {
   'use strict';
@@ -40,21 +40,14 @@
     save: (card, body) => tx('readwrite', (c, b) => { c.put(card); b.put(body, card.id); }),
     remove: (id) => tx('readwrite', (c, b) => { c.delete(id); b.delete(id); }),
 
-    newId: () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+    card: (id) => tx('readonly', (c) => c.get(id)),
+    // Change a stored card in one step, so a save can't slip in between.
+    patch: (id, fn) => tx('readwrite', (c) => {
+      const rq = c.get(id);
+      rq.onsuccess = () => { if (rq.result) { fn(rq.result); c.put(rq.result); } };
+    }),
 
-    toFile(card, body) {
-      return JSON.stringify({ app: 'predators-and-prey', card, body }, (k, v) =>
-        v instanceof Float32Array ? { f32: NN.bytesToText(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)) } : v);
-    },
-    fromFile(text) {
-      let d;
-      try {
-        d = JSON.parse(text, (k, v) =>
-          v && typeof v === 'object' && typeof v.f32 === 'string' ? new Float32Array(NN.textToBytes(v.f32).buffer) : v);
-      } catch (e) { throw new Error('That file is not a saved world.'); }
-      if (!d || d.app !== 'predators-and-prey' || !d.card || !d.body) throw new Error('That file is not a saved world.');
-      return d;
-    },
+    newId: () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8).padEnd(6, '0'),
   };
   global.Store = Store;
 })(window);

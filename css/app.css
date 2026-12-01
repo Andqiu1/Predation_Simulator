@@ -21,7 +21,7 @@ h2.grow { white-space: nowrap; }
 h2.grow + select { min-width: 0; max-width: 230px; }
 
 /* ---- controls ---- */
-button, .button, select, input[type="text"], input[type="number"] {
+button, .button, select, input[type="text"], input[type="number"], input[type="email"], input[type="password"] {
   font: inherit; color: var(--text); min-height: var(--control-height);
   border: var(--line) solid var(--edge-hard); border-radius: 0; padding: 0 var(--step-2);
 }
@@ -36,7 +36,7 @@ button:disabled { color: var(--edge-dark); cursor: default; }
 .primary { background: var(--action); color: var(--on-action); font-weight: var(--weight-strong); box-shadow: none; }
 .primary:hover { background: var(--action-hover); }
 .danger { color: var(--danger); }
-select, input[type="text"], input[type="number"] { background: var(--well); box-shadow: inset 1px 1px var(--edge-dark); min-width: 0; }
+select, input[type="text"], input[type="number"], input[type="email"], input[type="password"] { background: var(--well); box-shadow: inset 1px 1px var(--edge-dark); min-width: 0; }
 :focus-visible, .button:focus-within { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 input[type="range"], input[type="checkbox"], input[type="radio"], progress { accent-color: var(--action); }
 input[type="range"] { height: 18px; margin: 0; min-width: 0; }

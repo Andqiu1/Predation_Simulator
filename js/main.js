@@ -10,10 +10,11 @@
 
   const FRAME_BUDGET = 24;      // ms of simulation per drawn frame
   const AUTOSAVE_MS = 20000;
+  const CLOUD_MS = 5 * 60000;   // how often a watched world goes to the cloud
   let world = null;   // the open world, or null on the worlds screen
   let card = null;    // its card: { id, name, land, seed, … }
   let job = null;     // a running quick simulation
-  let lastSave = 0, dirty = false;
+  let lastSave = 0, lastPush = 0, dirty = false;
 
   const state = { running: true, speed: 3, showSensors: true, watch: 'predator', chart: 'animals' };
   let draft = {};     // rule values being set up for a new world
@@ -116,13 +117,39 @@
     el('worldsView').hidden = false;
     notice(message);
     try {
-      cards = await Store.list();
+      await loadCards();
     } catch (e) {
       cards = [];
-      notice('This browser is blocking storage, so worlds can\'t be saved here. Use Export to keep one as a file.');
+      notice('This browser is blocking storage, so worlds can\'t be saved here. Use Save file to keep one.');
     }
     if (world) return; // one was opened while the list loaded
     pick(cards.find((k) => k.id === from) || cards[0] || null);
+    if (Cloud.user) syncNow();
+  }
+
+  // Worlds of this browser, plus those of whoever is signed in.
+  async function loadCards() {
+    const u = Cloud.user;
+    cards = (await Store.list()).filter((k) => !k.account || (u && k.account === u.id));
+  }
+  async function refreshList() {
+    await loadCards();
+    if (world) return;
+    // Don't pull the new-world form out from under someone filling it in.
+    if (picked) pick(cards.find((k) => k.id === picked.id) || cards[0] || null); else renderList();
+  }
+
+  async function syncNow() {
+    el('syncState').textContent = 'Syncing with your account.';
+    try {
+      const notes = await Sync.run();
+      el('syncState').textContent = 'In step with your account.';
+      if (notes.length) notice(notes.join(' '));
+    } catch (e) {
+      el('syncState').textContent = e.message;
+    }
+    showAccount();
+    await refreshList().catch(() => {});
   }
 
   function pick(k) {
@@ -136,7 +163,10 @@
       facts(el('savedFacts'), [
         ['Predators', num(k.pred)], ['Prey', num(k.prey)], ['Step', num(k.steps)],
         ['Generation', k.gen.toFixed(1)], ['Last saved', ago(k.saved)], ['Map seed', k.seed],
+        ...(Cloud.enabled ? [['Kept in', !k.account ? 'this browser only' : k.newer ? 'your account, newer copy there' : k.pending ? 'this browser, waiting to sync' : 'your account']] : []),
       ]);
+      el('adoptBtn').hidden = !Cloud.user || !!k.account;
+      el('shareBtn').hidden = !Cloud.enabled;
       k.rules = Rules.legacy(k.rules);
       const diff = Rules.changed(k.rules);
       const group = (r) => Rules.GROUPS.find((g) => g.rules.includes(r)).name;
@@ -207,8 +237,9 @@
   el('continueBtn').onclick = () => openWorld(picked);
   el('deleteBtn').onclick = async () => {
     const k = picked;
-    if (!confirm(`Delete "${k.name}"? This can't be undone.`)) return;
-    try { await Store.remove(k.id); } catch (e) { notice(e.message); return; }
+    const where = k.account ? ' It will go from your account and every machine you use.' : '';
+    if (!confirm(`Delete "${k.name}"?${where} This can't be undone.`)) return;
+    try { await Sync.remove(k); } catch (e) { notice(e.message); return; }
     cards = cards.filter((c) => c !== k);
     pick(cards[0] || null);
   };
@@ -272,14 +303,22 @@
     return { predator: P.predator.map(NN.decode), prey: P.prey.map(NN.decode) };
   }
 
+  // A new card, belonging to whoever is signed in.
+  function newCard(from) {
+    const k = Object.assign({ id: Store.newId(), created: Date.now() }, from);
+    if (Cloud.user) Object.assign(k, { account: Cloud.user.id, rev: 0, file: null, pending: true });
+    return k;
+  }
+
   async function createWorld(name, rules, seed, brains) {
     const w = build(rules, seed, brains);
     if (brains && w.mode !== 'trained') throw new Error('Those brains don\'t fit this version of the simulator.');
-    enter(w, { id: Store.newId(), name, rules, seed, created: Date.now() });
+    enter(w, newCard({ name, rules, seed }));
     await save();
   }
 
   async function restoreWorld(k) {
+    if (k.newer) Object.assign(k, await Sync.fetch(k));
     const body = await Store.load(k.id);
     if (!body) throw new Error(`"${k.name}" has no saved data.`);
     k.rules = Rules.legacy(k.rules);
@@ -289,49 +328,234 @@
   }
 
   async function openWorld(k) {
-    try { enter(await restoreWorld(k), k); } catch (e) { notice(`Couldn't open "${k.name}". ${e.message}`); }
+    try {
+      if (k.account) {
+        // Another machine may have saved since this list was drawn. Without a
+        // connection, carry on with what is here.
+        el('syncState').textContent = 'Checking for a newer copy.';
+        const notes = await Sync.run().catch((e) => { if (k.newer) throw e; return []; });
+        const now = await Store.card(k.id);
+        if (!now) throw new Error('It is no longer here.');
+        k = now;
+        if (notes.length) notice(notes.join(' '));
+      }
+      const w = await restoreWorld(k);
+      delete k.newer;
+      enter(w, k);
+    } catch (e) { el('syncState').textContent = ''; notice(`Couldn't open "${k.name}". ${e.message}`); }
   }
 
-  el('importFile').onchange = async (e) => {
-    const file = e.target.files[0];
-    e.target.value = '';
-    if (!file) return;
-    try {
-      const d = Store.fromFile(await file.text());
-      d.card.rules = Rules.legacy(d.card.rules);
-      const w = new World(configFor(d.card.rules));
-      w.restore(d.body);
-      // A fresh id, so importing never overwrites a world already here.
-      enter(w, { id: Store.newId(), name: String(d.card.name || 'Imported world').slice(0, 40), rules: Rules.clean(d.card.rules), seed: String(d.card.seed), created: Date.now() });
-      await save();
-    } catch (err) {
-      notice(`Couldn't import ${file.name}. ${err instanceof TypeError ? 'The file is damaged.' : err.message}`);
+  // Add a world from a file or link as a new one, so it never replaces anything.
+  async function addWorld(blob) {
+    const d = await SaveFile.unpack(blob);
+    const rules = Rules.clean(d.card.rules);
+    const w = new World(configFor(rules));
+    const stream = NN.getSeed(), nextId = Agent._next;
+    w.restore(d.body);
+    const k = newCard({ name: d.card.name, rules, seed: d.card.seed });
+    describe(k, w);
+    await Store.save(k, w.serialize());
+    NN.setSeed(stream);
+    Agent._next = nextId;
+    return k;
+  }
+
+  async function importFiles(files) {
+    const failed = [];
+    let last = null;
+    for (const f of files) {
+      try { last = await addWorld(f); } catch (e) { failed.push(`${f.name}: ${e.message}`); }
     }
+    if (world) return;
+    await loadCards();
+    if (last) pick(cards.find((k) => k.id === last.id) || null);
+    notice(failed.join(' '));
+    if (last && Cloud.user) syncNow();
+  }
+  el('importFile').onchange = (e) => {
+    const files = [...e.target.files];
+    e.target.value = '';
+    importFiles(files);
   };
+  document.addEventListener('dragover', (e) => { if (!world && [...e.dataTransfer.types].includes('Files')) e.preventDefault(); });
+  document.addEventListener('drop', (e) => {
+    if (world || !e.dataTransfer.files.length) return;
+    e.preventDefault();
+    importFiles([...e.dataTransfer.files]);
+  });
+
+  // ===== account ============================================================
+
+  function showAccount() {
+    const u = Cloud.user;
+    el('account').hidden = !Cloud.enabled;
+    el('shareOpenBtn').hidden = !Cloud.enabled;
+    el('accountName').textContent = u ? u.email : '';
+    el('signInBtn').hidden = !!u;
+    el('signOutBtn').hidden = !u;
+    if (!u) el('syncState').textContent = '';
+  }
+  let joining = false;
+  function accountMode(join) {
+    joining = join;
+    el('accountTitle').textContent = join ? 'Create account' : 'Sign in';
+    el('accountGo').textContent = join ? 'Create account' : 'Sign in';
+    el('accountSwap').textContent = join ? 'I have an account' : 'Create an account';
+    el('password').autocomplete = join ? 'new-password' : 'current-password';
+    el('passwordHint').hidden = !join;
+    el('accountError').textContent = '';
+  }
+  el('signInBtn').onclick = () => { accountMode(false); el('password').value = ''; el('accountDialog').showModal(); };
+  el('accountSwap').onclick = () => accountMode(!joining);
+  el('accountCancel').onclick = () => el('accountDialog').close();
+  el('accountForm').onsubmit = async (e) => {
+    e.preventDefault();
+    el('accountGo').disabled = true;
+    el('accountError').textContent = '';
+    try {
+      await Cloud[joining ? 'signUp' : 'signIn'](el('email').value.trim(), el('password').value);
+      el('password').value = '';
+      el('accountDialog').close();
+      showAccount();
+      await syncNow();
+    } catch (err) { el('accountError').textContent = err.message; }
+    el('accountGo').disabled = false;
+  };
+  el('signOutBtn').onclick = async () => {
+    el('signOutBtn').disabled = true;
+    const kept = await Sync.signOut().catch(() => 0);
+    el('signOutBtn').disabled = false;
+    showAccount();
+    picked = null;
+    await loadCards();
+    pick(cards[0] || null);
+    if (kept) notice(`${plural(kept, 'world')} had changes that couldn't be sent. They stay in this browser, hidden, until you sign in again.`);
+  };
+  el('adoptBtn').onclick = async () => {
+    el('adoptBtn').disabled = true;
+    try { const n = await Sync.adopt(picked.id); if (n) notice(n); } catch (e) { notice(e.message); }
+    el('adoptBtn').disabled = false;
+    await refreshList();
+  };
+
+  // ===== sharing ============================================================
+
+  function download(blob, name) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+  }
+  // A world as a file, whether it is being watched or just listed.
+  async function fileOf(k) {
+    if (world && card === k) return SaveFile.pack(k, world.serialize());
+    if (k.newer) Object.assign(k, await Sync.fetch(k));
+    const body = await Store.load(k.id);
+    if (!body) throw new Error(`"${k.name}" has no saved data.`);
+    return SaveFile.pack(Object.assign({}, k, { rules: Rules.legacy(k.rules) }), body);
+  }
+  const say = (text) => { if (world) el('saveState').textContent = text; else notice(text); };
+  async function saveFile(k) {
+    try { download(await fileOf(k), SaveFile.fileName(k.name)); } catch (e) { say(e.message); }
+  }
+  el('fileBtn').onclick = () => saveFile(picked);
+  el('exportBtn').onclick = () => saveFile(card);
+
+  let sharing = null;
+  const linkOf = (code) => location.origin + location.pathname + '#share=' + code;
+  async function drawShares() {
+    const box = el('shareList');
+    box.textContent = '';
+    if (!Cloud.user) return;
+    for (const s of await Cloud.shares(sharing.id)) {
+      const row = document.createElement('li'), when = document.createElement('span');
+      const copy = document.createElement('button'), stop = document.createElement('button');
+      row.className = 'row';
+      when.className = 'grow';
+      when.textContent = 'Made ' + ago(Date.parse(s.created));
+      copy.type = stop.type = 'button';
+      copy.textContent = 'Copy link';
+      stop.textContent = 'Stop sharing';
+      copy.onclick = () => copyLink(s.code);
+      stop.onclick = async () => {
+        stop.disabled = true;
+        try { await Cloud.unshare(s.code); el('shareNote').textContent = 'That link is off. It can take a minute to stop working.'; await drawShares(); } catch (e) { el('shareNote').textContent = e.message; stop.disabled = false; }
+      };
+      row.append(when, copy, stop);
+      box.append(row);
+    }
+  }
+  async function copyLink(code) {
+    el('shareLink').value = linkOf(code);
+    el('shareLink').hidden = false;
+    el('shareLink').select();
+    try { await navigator.clipboard.writeText(linkOf(code)); el('shareNote').textContent = 'Link copied.'; } catch (e) { el('shareNote').textContent = 'Copy the link above.'; }
+  }
+  function openShare(k) {
+    sharing = k;
+    el('shareTitle').textContent = 'Share ' + k.name;
+    el('shareLink').hidden = true;
+    el('shareNote').textContent = Cloud.user ? '' : 'Sign in on the worlds screen to make a link. Save file works without an account.';
+    el('shareMake').disabled = !Cloud.user;
+    el('shareDialog').showModal();
+    drawShares().catch((e) => { el('shareNote').textContent = e.message; });
+  }
+  el('shareBtn').onclick = () => openShare(picked);
+  el('shareOpenBtn').onclick = () => openShare(card);
+  el('shareClose').onclick = () => el('shareDialog').close();
+  el('shareFile').onclick = () => saveFile(sharing);
+  el('shareMake').onclick = async () => {
+    el('shareMake').disabled = true;
+    el('shareNote').textContent = 'Making the link.';
+    try {
+      await copyLink(await Cloud.share(sharing.id, sharing.name, await fileOf(sharing)));
+      await drawShares();
+    } catch (e) { el('shareNote').textContent = e.message; }
+    el('shareMake').disabled = false;
+  };
+
+  // Arriving by a share link.
+  async function openLink() {
+    const m = /^#share=([a-z0-9]+)$/.exec(location.hash);
+    if (!m) return;
+    history.replaceState(null, '', location.pathname + location.search);
+    if (!Cloud.enabled) { notice('Share links are not set up on this copy of the game.'); return; }
+    if (!confirm('Add the shared world to your worlds?')) return;
+    try {
+      const k = await addWorld(await Cloud.fetchShared(m[1]));
+      await loadCards();
+      pick(cards.find((c) => c.id === k.id));
+      if (Cloud.user) syncNow();
+    } catch (e) { notice(e.message); }
+  }
+  window.addEventListener('hashchange', () => { if (!world) openLink(); });
 
   // ===== saving =============================================================
 
-  function refreshCard() {
-    const last = world.history[world.history.length - 1];
-    Object.assign(card, {
-      saved: Date.now(), steps: world.steps,
-      pred: world.countAlive('predator'), prey: world.countAlive('prey'),
+  // Bring a card up to date with its world.
+  function describe(k, w) {
+    const last = w.history[w.history.length - 1];
+    Object.assign(k, {
+      saved: Date.now(), steps: w.steps,
+      pred: w.countAlive('predator'), prey: w.countAlive('prey'),
       gen: last ? last.gen : 0,
       map: {
-        landSeed: world.landSeed,
-        rocks: world.rocks.map((r) => ({ x: r.x, y: r.y, radius: r.radius })),
-        hazards: world.hazards.map((h) => ({ x: h.x, y: h.y, radius: h.radius })),
-        agents: world.agents.filter((a) => a.alive).map((a) => ({ x: a.x, y: a.y, type: a.type, heading: a.heading })),
-        food: world.food.filter((f) => f.active).map((f) => ({ x: f.x, y: f.y })),
+        landSeed: w.landSeed,
+        rocks: w.rocks.map((r) => ({ x: r.x, y: r.y, radius: r.radius })),
+        hazards: w.hazards.map((h) => ({ x: h.x, y: h.y, radius: h.radius })),
+        agents: w.agents.filter((a) => a.alive).map((a) => ({ x: Math.round(a.x), y: Math.round(a.y), type: a.type, heading: +a.heading.toFixed(2) })),
+        food: w.food.filter((f) => f.active).map((f) => ({ x: Math.round(f.x), y: Math.round(f.y) })),
       },
     });
+    if (k.account) k.pending = true;
   }
 
   async function save() {
     if (!world) return true;
     lastSave = performance.now();
     dirty = false;
-    refreshCard();
+    describe(card, world);
     const mine = card;
     try {
       await Store.save(Object.assign({}, card), world.serialize());
@@ -339,21 +563,23 @@
       return true;
     } catch (e) {
       dirty = true;
-      if (card === mine) el('saveState').textContent = 'Not saved: this browser refused. Use Export to keep it.';
+      if (card === mine) el('saveState').textContent = 'Not saved: this browser refused. Use Save file to keep it.';
       return false;
     }
   }
-  el('saveBtn').onclick = save;
-  el('exportBtn').onclick = () => {
-    refreshCard();
-    const url = URL.createObjectURL(new Blob([Store.toFile(card, world.serialize())], { type: 'application/json' }));
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = card.name.replace(/[^\w -]+/g, '').trim().replace(/\s+/g, '-') + '.json';
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
-  };
-  document.addEventListener('visibilitychange', () => { if (document.hidden && dirty) save(); });
+  // Save here, then send to the account if there is one.
+  async function saveAndSend() {
+    const ok = await save();
+    const mine = card;
+    if (!ok || !mine || !mine.account || !Cloud.user) return;
+    lastPush = performance.now();
+    el('saveState').textContent = 'Saving to your account.';
+    let text = 'Saved to your account.';
+    try { const note = await Sync.push(mine.id); if (note) text = note; } catch (e) { text = e.message; }
+    if (card === mine) el('saveState').textContent = text;
+  }
+  el('saveBtn').onclick = saveAndSend;
+  document.addEventListener('visibilitychange', () => { if (document.hidden && dirty) saveAndSend(); });
   window.addEventListener('pagehide', () => { if (dirty) save(); });
 
   // ===== world screen =======================================================
@@ -361,7 +587,7 @@
   function enter(w, k) {
     world = w;
     card = k;
-    lastSave = performance.now();
+    lastSave = lastPush = performance.now();
     dirty = false;
     state.running = true;
     state.watch = 'predator';
@@ -392,12 +618,12 @@
   };
   el('renameBtn').onclick = () => {
     const name = prompt('Name this world', card.name);
-    if (name && name.trim()) { card.name = name.trim().slice(0, 40); syncName(); save(); }
+    if (name && name.trim()) { card.name = name.trim().slice(0, 40); syncName(); saveAndSend(); }
   };
   function togglePlay() {
     state.running = !state.running;
     syncPlay();
-    if (!state.running) save();
+    if (!state.running) saveAndSend();
   }
   el('playBtn').onclick = togglePlay;
   document.addEventListener('keydown', (e) => {
@@ -511,7 +737,8 @@
     f.c.setTransform(scale, 0, 0, scale, 0, 0);
     Viz.drawWorld(f.c, world, state);
     if (tick++ % 3 === 0) drawPanels(); // 20 times a second is plenty to read
-    if (dirty && t0 - lastSave > AUTOSAVE_MS) save();
+    if (dirty && card.account && t0 - lastPush > CLOUD_MS) saveAndSend();
+    else if (dirty && t0 - lastSave > AUTOSAVE_MS) save();
   }
 
   // ===== quick simulate =====================================================
@@ -610,7 +837,7 @@
     } catch (e) { failed = e; console.error(e); }
     world.hidden = false;
     if (trainer) NN.setSeed(stream); // training leaves this world untouched
-    else { dirty = true; await save(); }
+    else { dirty = true; await save(); saveAndSend(); }
     job = null;
     report(kind, done, (performance.now() - t0) / 1000, before, trainer, failed);
   }
@@ -689,6 +916,13 @@
   // For checking things from the browser console.
   window.Sim = { get world() { return world; }, get card() { return card; } };
 
-  showWorlds();
+  Sync.hooks.open = () => (world ? card : null);
+  Sync.hooks.save = async () => { if (!(await save())) throw new Error('This browser refused to store the world.'); };
+  Sync.hooks.renamed = syncName;
+  // Signing in or out in another tab.
+  window.addEventListener('storage', (e) => { if (e.key === 'pnp-account') { showAccount(); if (!world) showWorlds(); } });
+
+  showAccount();
+  showWorlds().then(openLink);
   requestAnimationFrame(frame);
 })();
