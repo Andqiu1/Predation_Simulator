@@ -133,6 +133,7 @@
   --text-small: var(--size-1);
   --text-body: var(--size-2);
   --text-lead: var(--size-3);
+  --text-map: max(var(--text-body), min(1.75cqw, 2.6cqh)); /* over the map, and grows with it */
   --weight-strong: 700;
   --leading: 1.4;
 

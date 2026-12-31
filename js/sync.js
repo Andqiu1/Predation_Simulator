@@ -84,10 +84,10 @@
   async function pushOne(id, account) {
     const k = await Store.card(id);
     if (!k || k.account !== account || !k.pending) return null;
-    const body = await Store.load(id);
-    if (!body) return null;
+    const file = await Helpers.run('pack', { card: k });
+    if (!file) return null;
     try {
-      const done = await Cloud.push(account, id, bare(k), k.rev || 0, k.file, await SaveFile.pack(k, body));
+      const done = await Cloud.push(account, id, bare(k), k.rev || 0, k.file, file);
       await edit(id, (c) => {
         c.rev = done.rev; c.file = done.file;
         delete c.newer;

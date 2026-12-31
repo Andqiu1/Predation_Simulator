@@ -20,8 +20,8 @@ machines change the same world, both versions are kept.
 
 - *This world, ahead in time* runs the open world as fast as the computer allows.
 - *Training games* plays rounds of short hunts between the world's best brains
-  and breeds the winners. The open world is untouched, and the result can seed a
-  new one.
+  and breeds the winners, using every processor core but one. The open world is
+  untouched, and the result can seed a new one.
 
 ## Rules
 
@@ -66,12 +66,31 @@ Height comes first. Marsh gathers in hollows and creeps along valleys, rock
 breaks through on high ground along a shared grain, and soil is richest low down
 and near water. A seed always makes the same land.
 
+## Speed
+
+With 200 animals, every step uses some 350,000 network weights, adjusts them all,
+and checks about 9,000 pairs of neighbours for who sees whom. So:
+
+- That arithmetic is WebAssembly, four numbers at a time, and the brains and lists
+  of neighbours live in its memory (`js/kernel.js`). Browsers without it use a
+  JavaScript version that gives exactly the same results.
+- The map and the picture of a brain are drawn straight into arrays of pixels. The
+  map is drawn at its natural 600 by 400 and enlarged by CSS.
+- The world steps by the clock, 60 steps a second at speed 1. When the computer
+  can't keep up, the world slows down and the page stays responsive.
+- Saving and training games run on background threads (`js/helpers.js`).
+- Nothing is drawn while a world is paused and nobody touches the page.
+
+To see what a change costs, compare old and new side by side on the same saved
+world, and also with the browser's graphics acceleration switched off.
+
 ## Project layout
 
 | File | Role |
 |------|------|
 | `css/tokens.css` | design tokens: every colour, size and font, also read by the canvases |
 | `css/app.css` | layout and components, using tokens only |
+| `js/kernel.js` | the heavy arithmetic: WebAssembly, with JavaScript twins for older browsers |
 | `js/nn.js` | network, learning, crossover and mutation, seeded randomness |
 | `js/agent.js` | the `Agent` class and default constants (`CONFIG`) |
 | `js/terrain.js` | land generation |
@@ -81,6 +100,7 @@ and near water. A seed always makes the same land.
 | `js/viz.js` | all drawing |
 | `js/store.js` | worlds saved in this browser |
 | `js/savefile.js` | save files: packing, and checking files from strangers |
+| `js/helpers.js` | background threads for saving, packing and training games |
 | `js/config.js` | address of the cloud project, blank for none |
 | `mechanics.html`, `js/mechanics.js` | reference page; its numbers are read from the constants |
 | `js/cloud.js` | accounts, cloud files and share links |
@@ -92,11 +112,12 @@ and near water. A seed always makes the same land.
 Node tools, no dependencies:
 
 ```
-node _test.js      # checks
+node _test.js      # checks (add words to run only those: node _test.js thirst)
 node _testsave.js  # save-file checks, including hostile files
 node cloud/check.js  # attack your real cloud project's access rules
 node _train.js     # evolve js/pretrained.js on every core (RESUME=1 to continue)
 node _probe.js     # ecology health and skill over many worlds
+node _kernel.js    # rebuild the WebAssembly in js/kernel.js after editing its text
 ```
 
 Adding a sense: append it to the end of the input in `World.sense`, raise

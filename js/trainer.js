@@ -61,7 +61,7 @@
       const layers = c.layersFor(type);
       for (const g of job[type]) {
         const s = w._freeSpot(11);
-        const a = new Agent(type, s.x, s.y, new NN.NeuralNet(layers).fromGenome(g), c);
+        const a = new Agent(type, s.x, s.y, new NN.NeuralNet(layers, g), c);
         a.energy = 0.5 + NN.random() * 0.8; // hunger varies, so skill must too
         a.water = 0.15 + NN.random() * 0.85;
         a.dry = 0;
@@ -88,6 +88,7 @@
       // a predator's nose; too little and they hide until they starve.
       prey: cast.prey.map((a) => (GAME.preyAge * a.age - GAME.preyDry * a.dry) / job.steps + GAME.preyMeal * a.foodEaten),
     };
+    w.dispose();
     const sum = (l, f) => l.reduce((n, a) => n + f(a), 0);
     return {
       scores,
@@ -116,7 +117,7 @@
           else if (list.length) {
             g = Float32Array.from(NN.adapt(list[i % list.length], layers));
             NN.mutate(g, cfg.mutationRate, cfg.mutationAmount, layers);
-          } else g = new NN.NeuralNet(layers).toGenome();
+          } else g = NN.randomGenome(layers);
           pop.push(g);
         }
       }

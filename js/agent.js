@@ -294,6 +294,8 @@
       this.prevEnergy = this.energy; // energy when it last decided (for the learning reward)
       this.threat = 0;        // last-sensed "predator is near" signal
       this.targetSense = 0;   // last-sensed "a meal is in sight" signal
+      this.waterSense = 0;    // last-sensed "water is near" signal
+      this.drank = 0;         // reward for drinking since it last decided
       this.ate = false;       // ate since it last decided
       this.sated = false;     // was full when it last decided
 
@@ -302,10 +304,7 @@
       this.embody(cfg || CONFIG);
       this.hue = NN.random() * 360; // lineage colour, inherited by offspring
 
-      // Populated by World.sense() each step; used by the visualiser.
-      this.sensors = null;
-      this.input = new Float32Array(CONFIG.inputs);
-      this.lastOutput = [0, 0];
+      this.lastOutput = [0, 0]; // what it last decided: [steer, throttle]
     }
 
     // Take on the physical limits a world's rules set for this species.

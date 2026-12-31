@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <link rel="icon" href="data:," />
 <title>Predators and Prey</title>
-<link rel="stylesheet" href="css/tokens.css?v=5" />
-<link rel="stylesheet" href="css/app.css?v=5" />
+<link rel="stylesheet" href="css/tokens.css?v=6" />
+<link rel="stylesheet" href="css/app.css?v=6" />
 </head>
 <body>
 
@@ -26,7 +26,7 @@
       </div>
     </section>
 
-    <div class="table-top"><canvas class="map" id="preview" role="img" aria-label="Map of the selected world"></canvas></div>
+    <div class="table-top"><div class="map"><canvas id="preview" role="img" aria-label="Map of the selected world"></canvas></div></div>
 
     <form class="pane side" id="newForm" aria-label="New world">
       <h2 class="title">New world</h2>
@@ -77,7 +77,7 @@
     </div>
   </div>
   <div class="desk">
-    <div class="table-top"><canvas class="map" id="world" role="img" aria-label="Live map. Click an animal to follow it."></canvas></div>
+    <div class="table-top"><div class="map"><canvas id="world" role="img" aria-label="Live map. Click an animal to follow it."></canvas><p id="mapNote" role="status"></p></div></div>
     <div class="pane side">
       <div class="tabs" role="tablist">
         <button role="tab" id="tab-watch" aria-controls="panel-watch" aria-selected="true">Watch</button>
@@ -202,18 +202,20 @@
 
 <!-- Settings are never cached, so editing js/config.js takes effect on the next load. -->
 <script>document.write('<script src="js/config.js?t=' + Date.now() + '"></' + 'script>')</script>
-<script src="js/nn.js?v=5"></script>
-<script src="js/agent.js?v=5"></script>
-<script src="js/terrain.js?v=5"></script>
-<script src="js/rules.js?v=5"></script>
-<script src="js/world.js?v=5"></script>
-<script src="js/trainer.js?v=5"></script>
-<script src="js/viz.js?v=5"></script>
-<script src="js/store.js?v=5"></script>
-<script src="js/savefile.js?v=5"></script>
-<script src="js/cloud.js?v=5"></script>
-<script src="js/sync.js?v=5"></script>
-<script src="js/pretrained.js?v=5"></script>
-<script src="js/main.js?v=5"></script>
+<script src="js/kernel.js?v=6"></script>
+<script src="js/nn.js?v=6"></script>
+<script src="js/agent.js?v=6"></script>
+<script src="js/terrain.js?v=6"></script>
+<script src="js/rules.js?v=6"></script>
+<script src="js/world.js?v=6"></script>
+<script src="js/trainer.js?v=6"></script>
+<script src="js/viz.js?v=6"></script>
+<script src="js/store.js?v=6"></script>
+<script src="js/savefile.js?v=6"></script>
+<script src="js/helpers.js?v=6"></script>
+<script src="js/cloud.js?v=6"></script>
+<script src="js/sync.js?v=6"></script>
+<script src="js/pretrained.js?v=6"></script>
+<script src="js/main.js?v=6"></script>
 </body>
 </html>

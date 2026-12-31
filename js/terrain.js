@@ -28,8 +28,40 @@
     const c = hash(ix, iy + 1, seed), d = hash(ix + 1, iy + 1, seed);
     return a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy;
   }
+  // The same noise along a row: out[i] = noise((i * step) / wave + shift, y, seed).
+  // Neighbours mostly share the corners they lie between, so look those up only
+  // when they change.
+  function noiseRow(out, step, wave, shift, y, seed) {
+    const iy = Math.floor(y);
+    let fy = y - iy, last = NaN, a = 0, b = 0, c = 0, d = 0;
+    fy = fy * fy * fy * (fy * (fy * 6 - 15) + 10);
+    for (let i = 0; i < out.length; i++) {
+      const x = (i * step) / wave + shift, ix = Math.floor(x);
+      if (ix !== last) {
+        if (ix === last + 1) { a = b; c = d; } else { a = hash(ix, iy, seed); c = hash(ix, iy + 1, seed); }
+        b = hash(ix + 1, iy, seed); d = hash(ix + 1, iy + 1, seed);
+        last = ix;
+      }
+      let fx = x - ix;
+      fx = fx * fx * fx * (fx * (fx * 6 - 15) + 10);
+      out[i] = a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy;
+    }
+  }
   const height = (x, y, s) =>
     0.62 * noise(x / 310, y / 310, s) + 0.27 * noise(x / 140 + 9, y / 140, s + 1) + 0.11 * noise(x / 62, y / 62 + 5, s + 2);
+
+  // height() at every point of a grid `step` apart, row after row.
+  function heights(cols, rows, step, s) {
+    const out = new Float32Array(cols * rows), n1 = new Float64Array(cols), n2 = new Float64Array(cols), n3 = new Float64Array(cols);
+    for (let j = 0; j < rows; j++) {
+      const y = j * step;
+      noiseRow(n1, step, 310, 0, y / 310, s);
+      noiseRow(n2, step, 140, 9, y / 140, s + 1);
+      noiseRow(n3, step, 62, 0, y / 62 + 5, s + 2);
+      for (let i = 0; i < cols; i++) out[j * cols + i] = 0.62 * n1[i] + 0.27 * n2[i] + 0.11 * n3[i];
+    }
+    return out;
+  }
 
   function slope(x, y, s) {
     const e = 8;
@@ -112,13 +144,15 @@
   function fertility(land, x, y) {
     let wet = 0;
     for (const h of land.hazards) {
-      const d = Math.hypot(h.x - x, h.y - y) - h.radius;
-      if (d < 70) wet = Math.max(wet, d < 0 ? 1 : 1 - d / 70);
+      const dx = h.x - x, dy = h.y - y, far = h.radius + 70, d2 = dx * dx + dy * dy;
+      if (d2 >= far * far) continue;
+      const d = Math.sqrt(d2) - h.radius;
+      wet = Math.max(wet, d < 0 ? 1 : 1 - d / 70);
     }
     const low = 1 - (height(x, y, land.seed) - 0.3) / 0.4;
     const patch = noise(x / 95 + 31, y / 95 + 17, land.seed + 7) - 0.5;
     return Math.max(0, Math.min(1, 0.5 * low + 0.3 * wet + 0.9 * patch + 0.12));
   }
 
-  global.Terrain = { generate, fertility, height, noise };
+  global.Terrain = { generate, fertility, height, heights, noise, noiseRow };
 })(window);

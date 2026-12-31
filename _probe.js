@@ -9,7 +9,7 @@ const os = require('os');
 const path = require('path');
 const { Worker, isMainThread, parentPort } = require('worker_threads');
 global.window = global;
-for (const f of ['nn.js', 'agent.js', 'terrain.js', 'rules.js', 'world.js', 'pretrained.js']) {
+for (const f of ['kernel.js', 'nn.js', 'agent.js', 'terrain.js', 'rules.js', 'world.js', 'pretrained.js']) {
   const p = f === 'pretrained.js' && process.env.BRAINS || path.join(__dirname, 'js', f);
   (0, eval)(fs.readFileSync(p, 'utf8'));
 }

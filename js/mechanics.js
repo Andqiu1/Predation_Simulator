@@ -284,7 +284,7 @@ prey:     (${f(G.preyAge)} * survived - ${f(G.preyDry)} * dry) / T + ${f(G.preyM
 <li><b>Skill</b> shows catches and meals per 1,000 agent-steps lived, smoothed by a moving average.</li>
 <li><b>Generation</b> is the mean over living agents. Founders are generation 0, and any young or wanderer is 1 more than its higher parent.</li>
 <li><b>Extinctions</b> counts the times a species was found at 0 when sampled.</li>
-<li><b>Learned change</b> is the sum of absolute differences between current and inborn network weights, refreshed every 16 steps.</li>
+<li><b>Learned change</b> is the sum of absolute differences between current and inborn network weights.</li>
 </ul>`],
   ];
 

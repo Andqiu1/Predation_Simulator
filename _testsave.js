@@ -3,7 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const assert = require('assert');
 global.window = global;
-for (const f of ['nn.js', 'agent.js', 'terrain.js', 'rules.js', 'world.js', 'savefile.js', 'pretrained.js']) {
+for (const f of ['kernel.js', 'nn.js', 'agent.js', 'terrain.js', 'rules.js', 'world.js', 'savefile.js', 'pretrained.js']) {
   (0, eval)(fs.readFileSync(path.join(__dirname, 'js', f), 'utf8'));
 }
 const finger = (w) => JSON.stringify([w.steps, w.births, w.deaths, w.agents.map((a) => [a.id, a.x, a.y, a.energy, a.brain.w[5]])]);
@@ -29,7 +29,11 @@ const gz = async (text) => new Blob(['PNPWORLD1\n', await new Response(new Blob(
   assert.strictEqual(finger(b), finger(a));
   console.log('ok  a saved file resumes exactly where it stopped');
 
-  // Every kind of damage must be refused, never half-loaded.
+  // Every kind of damage must be refused, never half-loaded. A few animals of
+  // each species are enough to damage, and much quicker to pack 200 times.
+  const few = (type) => b.agents.filter((a) => a.type === type).slice(0, 6);
+  b.agents = [...few('predator'), ...few('prey')];
+  for (const type of ['predator', 'prey']) { b.hall[type].length = Math.min(3, b.hall[type].length); b.founders[type].length = 3; }
   const base = () => JSON.parse(JSON.stringify({ app: 'predators-and-prey', card, body: b.serialize() }, (k, v) =>
     (v instanceof Float32Array ? { f32: NN.bytesToText(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)) } : v)));
   const good = JSON.stringify(base());
@@ -95,6 +99,7 @@ const gz = async (text) => new Blob(['PNPWORLD1\n', await new Response(new Blob(
     try { w.restore(e.body); } catch (err) { assert(/different/.test(err.message), err.stack); refused++; continue; }
     for (let t = 0; t < 10; t++) w.step();
     assert(w.agents.every((q) => isFinite(q.x + q.y + q.energy)));
+    w.dispose();
     ran++;
   }
   console.log(`ok  150 random corruptions: ${refused} refused, ${ran} harmless`);

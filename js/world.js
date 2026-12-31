@@ -23,10 +23,10 @@
 
   // ---- small math helpers ----------------------------------------------------
 
-  // Wrap any angle into [-π, π]. Headings and view angles must stay bounded or
-  // they slowly drift into huge values that cost precision (and once cost a
-  // multi-hundred-iteration normalisation loop per glance).
+  // Wrap any angle into [-π, π]. Headings must stay bounded or they slowly drift
+  // into huge values that cost precision.
   function wrapAngle(a) {
+    if (a >= -Math.PI && a <= Math.PI) return a;
     a = (a + Math.PI) % TWO_PI;
     if (a < 0) a += TWO_PI;
     return a - Math.PI;
@@ -54,61 +54,150 @@
     return m;
   }
 
-  // Does the segment (x0,y0)-(x1,y1) pass within r of (cx,cy)? Used for rocks
-  // blocking line of sight.
-  function segHitsCircle(x0, y0, x1, y1, cx, cy, r) {
-    const dx = x1 - x0, dy = y1 - y0;
-    const fx = x0 - cx, fy = y0 - cy;
-    const aa = dx * dx + dy * dy;
-    let t = aa === 0 ? 0 : -(fx * dx + fy * dy) / aa;
-    if (t < 0) t = 0; else if (t > 1) t = 1;
-    const px = x0 + t * dx - cx, py = y0 + t * dy - cy;
-    return px * px + py * py <= r * r;
+  const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+
+  // How fast something seen is getting nearer, from -1 to 1. 0 if it just came
+  // into sight or just left it.
+  function closing(now, before, gain) {
+    if (now === 0 || before === 0) return 0;
+    const v = (now - before) * gain;
+    return v > 1 ? 1 : v < -1 ? -1 : v;
   }
 
-  // ---- spatial hash grid -------------------------------------------------
+  // ---- who is near here? ---------------------------------------------------
 
-  // A uniform bucket grid so vision, eating, and mate-finding query only the
-  // neighbourhood instead of scanning every agent. With no population caps
-  // this is what keeps large populations affordable: O(neighbours), not O(n).
-  class Grid {
-    constructor(w, h, cell) {
-      this.cell = cell;
-      this.cols = Math.max(1, Math.ceil(w / cell));
-      this.rows = Math.max(1, Math.ceil(h / cell));
-      this.buckets = new Array(this.cols * this.rows);
-      for (let i = 0; i < this.buckets.length; i++) this.buckets[i] = [];
+  // Sight, meals and mates all come down to finding neighbours. The living and
+  // the plants are each sorted by grid cell into flat lists, cell after cell and
+  // row after row, so a search reads straight along memory and only ever meets
+  // its own neighbourhood. With no population caps this is what keeps large
+  // populations affordable. One pair serves every world: a step fills it afresh.
+  // The lists live in the kernel's memory, where it can search them four at a time.
+  const CELL = 64;
+  const GONE = 9;                 // the kind of something caught or eaten since
+  const NONE = 255, NEVER = 254;  // mate keys: can't breed now; matches nobody
+  const FAR = 1e9;                // where padding goes, out of everyone's sight
+  const four = (n) => (n + 3) & ~3;
+  class Near {
+    constructor() {
+      this.cols = this.rows = this.cells = 0;
+      this.room = 0;
+      this.hold(256);
     }
-
-    clear() {
-      for (let i = 0; i < this.buckets.length; i++) this.buckets[i].length = 0;
+    hold(n) {
+      if (this.room) Kernel.free(this.X, this.span * 5);
+      this.room = four(n);
+      this.span = this.room + 4;           // the kernel may read 3 past the last
+      // By place in the sorted order, in kernel memory:
+      this.X = Kernel.alloc(this.span * 5);
+      this.Y = this.X + this.span;
+      this.BULK = this.Y + this.span;      // how large it looks, 1 being normal
+      this.KIND = this.BULK + this.span;   // vision channel: 0 predator, 1 prey, 2 plant
+      this.KEY = this.KIND + this.span;    // see World._mateKey
+      this.who = new Int32Array(this.room);   // which item it is
+      // By item, in the order of the world's own list:
+      this.cell = new Int32Array(this.room);
+      this.place = new Int32Array(this.room); // where it was put, or -1
+      this.marsh = new Uint8Array(this.room); // is it wading?
+      this.shore = new Uint8Array(this.room); // can it drink from here?
     }
-
-    insert(item, x, y) {
-      let cx = (x / this.cell) | 0, cy = (y / this.cell) | 0;
-      if (cx < 0) cx = 0; else if (cx >= this.cols) cx = this.cols - 1;
-      if (cy < 0) cy = 0; else if (cy >= this.rows) cy = this.rows - 1;
-      this.buckets[cy * this.cols + cx].push(item);
-    }
-
-    // Call cb for every item in buckets overlapping the circle (x,y,r). Items
-    // just outside the circle can be included — callers do their own exact
-    // distance check.
-    forEach(x, y, r, cb) {
-      let x0 = ((x - r) / this.cell) | 0, x1 = ((x + r) / this.cell) | 0;
-      let y0 = ((y - r) / this.cell) | 0, y1 = ((y + r) / this.cell) | 0;
-      if (x0 < 0) x0 = 0;
-      if (y0 < 0) y0 = 0;
-      if (x1 >= this.cols) x1 = this.cols - 1;
-      if (y1 >= this.rows) y1 = this.rows - 1;
-      for (let gy = y0; gy <= y1; gy++) {
-        for (let gx = x0; gx <= x1; gx++) {
-          const b = this.buckets[gy * this.cols + gx];
-          for (let i = 0; i < b.length; i++) cb(b[i]);
-        }
+    // Start over for n items: count() each one's cell, then order(), then put().
+    begin(w, h, n) {
+      if (n > this.room) this.hold(Math.max(n, this.room * 2));
+      this.cols = Math.max(1, Math.ceil(w / CELL));
+      this.rows = Math.max(1, Math.ceil(h / CELL));
+      if (this.cells !== this.cols * this.rows) {
+        this.cells = this.cols * this.rows;
+        this.FIRST = Kernel.alloc(four(this.cells + 1)); // by cell: the first place it uses
+        this.next = new Int32Array(this.cells + 1);
       }
+      Kernel.I.fill(0, this.FIRST, this.FIRST + this.cells + 1);
+    }
+    count(i, x, y) {
+      const c = this.row(y) * this.cols + this.col(x);
+      this.cell[i] = c;
+      Kernel.I[this.FIRST + c + 1]++;
+    }
+    order() {
+      const I = Kernel.I, first = this.FIRST;
+      for (let c = 1; c <= this.cells; c++) I[first + c] += I[first + c - 1];
+      for (let c = 0; c <= this.cells; c++) this.next[c] = I[first + c];
+      // Padding after the last one.
+      const M = Kernel.M, n = I[first + this.cells];
+      for (let p = n; p < n + 4; p++) { M[this.X + p] = FAR; M[this.Y + p] = FAR; }
+    }
+    put(i, x, y, bulk, kind, key) {
+      const M = Kernel.M, I = Kernel.I, p = this.next[this.cell[i]]++;
+      this.place[i] = p;
+      this.who[p] = i;
+      M[this.X + p] = x;
+      M[this.Y + p] = y;
+      M[this.BULK + p] = bulk;
+      I[this.KIND + p] = kind;
+      I[this.KEY + p] = key;
+    }
+    // The grid column (or row) holding x, or the nearest one there is.
+    col(x) { const c = (x / CELL) | 0; return c < 0 ? 0 : c >= this.cols ? this.cols - 1 : c; }
+    row(y) { const r = (y / CELL) | 0; return r < 0 ? 0 : r >= this.rows ? this.rows - 1 : r; }
+    // The places used by columns c0 to c1 of a row: from first(row, c0) up to
+    // first(row, c1 + 1).
+    first(row, col) { return Kernel.I[this.FIRST + row * this.cols + col]; }
+    // Have the kernel scan every cell within range of (x, y).
+    scan(x, y, range, rocks) {
+      const c0 = this.col(x - range), c1 = this.col(x + range), r0 = this.row(y - range), r1 = this.row(y + range);
+      Kernel.scan(SCENE * 4, this.X * 4, this.span * 4, (this.FIRST + r0 * this.cols + c0) * 4,
+        (c1 + 1 - c0) * 4, this.cols * 4, r1 + 1 - r0, rocks);
     }
   }
+  const S = Kernel.SCENE, SCENE = Kernel.alloc(S.size); // see kernel.js
+  const ANIMALS = new Near(), PLANTS = new Near();
+
+  // The rocks and marsh of the world being stepped, as lists for the kernel.
+  const LAND = {
+    of: 0, room: 0, rocks: 0, pools: 0,
+    // Lay out a world's circles, unless they are the ones already here.
+    bring(world) {
+      if (this.of === world.landId) return;
+      this.of = world.landId;
+      const n = four(Math.max(world.rockX.length, world.poolX.length, 1));
+      if (n > this.room) {
+        if (this.room) Kernel.free(this.ROCKS, this.room * 6);
+        this.room = n;
+        this.ROCKS = Kernel.alloc(n * 6);
+        this.POOLS = this.ROCKS + n * 3;
+      }
+      const M = Kernel.M, lay = (at, x, y, r) => {
+        for (let i = 0; i < this.room; i++) {
+          M[at + i] = i < x.length ? x[i] : FAR;
+          M[at + this.room + i] = i < x.length ? y[i] : FAR;
+          M[at + 2 * this.room + i] = i < x.length ? r[i] : 0;
+        }
+        return four(x.length) * 4;
+      };
+      this.rocks = lay(this.ROCKS, world.rockX, world.rockY, world.rockR);
+      this.pools = lay(this.POOLS, world.poolX, world.poolY, world.poolR);
+    },
+  };
+  let landCounter = 0;
+
+  // The shape of a field of view: which way each sector's middle points, and the
+  // cosines of the angles, out from straight ahead, where one sector ends and
+  // the next begins. Comparing those finds a sector without working out angles.
+  function eyeFor(fov, sectors) {
+    if (sectors > 8) throw new Error('The kernel looks through 8 sectors at most.');
+    const width = fov / sectors, odd = sectors % 2 === 1, n = Math.ceil(sectors / 2);
+    const middle = (i) => (i + 0.5) * width - fov / 2;
+    return {
+      half: fov / 2, n, right: sectors >> 1, left: odd ? sectors >> 1 : (sectors >> 1) - 1,
+      edge: Array.from({ length: 4 }, (_, k) => (k < n ? Math.cos(Math.min(Math.PI, (k + (odd ? 0.5 : 1)) * width)) : -2)),
+      cos: Array.from({ length: 8 }, (_, i) => (i < sectors ? Math.cos(middle(i)) : 0)),
+      sin: Array.from({ length: 8 }, (_, i) => (i < sectors ? Math.sin(middle(i)) : 0)),
+    };
+  }
+  let eyeInUse = null; // whose shape the scene holds now
+
+  // What the last look found about the ground and mates. The rest is in the scene.
+  const VIEW = { cos: 0.5, sin: 0.5, cover: false, marsh: false, shore: false, water: 0.5, waterX: 0.5, waterY: 0.5, mate: -1, mateD: 0.5 };
+  const NOWHERE = { side: 0, ahead: 0 }, BEARING = { side: 0.5, ahead: 0.5 };
 
   let terrainCounter = 0;
 
@@ -136,9 +225,29 @@
     }));
     return Object.assign({}, d, { format: 4, agents, hall: stock(d.hall), founders: stock(d.founders) });
   }
-  function cloneStock(s) {
-    const c = (r) => Object.assign({}, r, { genome: Float32Array.from(r.genome) });
+  function cloneStock(s, room) {
+    const c = (r) => {
+      const genome = room(r.genome.length);
+      genome.set(r.genome);
+      return Object.assign({}, r, { genome });
+    };
     return { predator: s.predator.map(c), prey: s.prey.map(c) };
+  }
+  // Hands out arrays cut from a few large blocks, listed in `blocks`. A saved
+  // world's numbers are quicker to pass around in a few pieces than in a thousand.
+  function shelf() {
+    const SIZE = 1 << 18;
+    let block = null, used = 0;
+    const room = (n) => {
+      if (!block || used + n > block.length) {
+        block = new Float32Array(Math.max(n, SIZE));
+        used = 0;
+        room.blocks.push(block.buffer);
+      }
+      return block.subarray(used, used += n);
+    };
+    room.blocks = [];
+    return room;
   }
 
   class World {
@@ -174,8 +283,10 @@
       // terrain layer.
       this.terrainVersion = 0;
 
-      this.agentGrid = new Grid(this.w, this.h, 64);
-      this.foodGrid = new Grid(this.w, this.h, 64);
+      this.eyes = {
+        predator: eyeFor(cfg.predFov, cfg.visionSectors),
+        prey: eyeFor(cfg.preyFov, cfg.visionSectors),
+      };
 
       // Genomes used to seed the INITIAL population only. null = random brains.
       this.init = null; // { predator: [genome…], prey: [genome…] }
@@ -197,9 +308,9 @@
     spawnInitial() {
       const cfg = this.cfg;
 
+      this.dispose();
       this._spawnTerrain();      // rocks + bogs first, so life spawns clear of them
 
-      this.agents = [];
       this._spawnSpecies('predator', cfg.numPredators);
       this._spawnSpecies('prey', cfg.numPrey);
 
@@ -222,12 +333,27 @@
       this.selected = this.getBestAlive('predator') || this.getBestAlive('prey');
     }
 
+    // Give back the memory of every brain. For a world nobody will use again.
+    dispose() {
+      for (const a of this.agents) if (a.brain) a.brain.free();
+      this.agents = [];
+    }
+
     // The land itself (see terrain.js), plus a coarse map of soil quality.
     _spawnTerrain() {
       const land = Terrain.generate(this.cfg);
       this.landSeed = land.seed;
       this.rocks = land.rocks;
       this.hazards = land.hazards;
+      this._mapLand();
+    }
+
+    // Lay the land out as flat arrays, which every step reads many times over.
+    _mapLand() {
+      const flat = (list, k) => Float64Array.from(list, (c) => c[k]);
+      this.rockX = flat(this.rocks, 'x'); this.rockY = flat(this.rocks, 'y'); this.rockR = flat(this.rocks, 'radius');
+      this.poolX = flat(this.hazards, 'x'); this.poolY = flat(this.hazards, 'y'); this.poolR = flat(this.hazards, 'radius');
+      this.landId = ++landCounter;
       this._mapSoil();
     }
 
@@ -254,15 +380,19 @@
     _spawnSpecies(type, count) {
       const base = type === 'predator' ? 7 : 5;
       const brains = this.init && this.init[type];
+      const layers = this.cfg.layersFor(type);
       const founders = [];
       for (let i = 0; i < count; i++) {
-        const brain = new NN.NeuralNet(this.cfg.layersFor(type));
-        // Cycle through the loaded genomes if there are fewer than `count`.
-        if (brains && brains.length) brain.fromGenome(brains[i % brains.length]);
+        // Loaded genomes are dealt out in turn. Where no fresh one is made, the
+        // random numbers it would have taken are passed over, so the same seed puts
+        // everyone in the same places. A `still` world is only for looking at.
+        const still = this.cfg.still, loaded = brains && brains.length;
+        if (still || loaded) NN.skipGenome(layers);
+        const genome = still ? null : loaded ? brains[i % brains.length] : NN.randomGenome(layers);
         const s = this._freeSpot(base + 4);
-        const a = new Agent(type, s.x, s.y, brain, this.cfg);
+        const a = new Agent(type, s.x, s.y, genome && new NN.NeuralNet(layers, genome), this.cfg);
         this.agents.push(a);
-        founders.push({ genome: brain.toGenome(), hue: a.hue, generation: 0 });
+        if (genome) founders.push({ genome: Float32Array.from(genome), hue: a.hue, generation: 0 });
       }
       this.founders[type] = founders;
     }
@@ -282,11 +412,9 @@
 
     // Is (x,y) inside any rock (optionally with a padding margin)?
     _inRock(x, y, pad) {
-      const p = pad || 0;
-      for (let i = 0; i < this.rocks.length; i++) {
-        const r = this.rocks[i];
-        const dx = x - r.x, dy = y - r.y;
-        const rr = r.radius + p;
+      const { rockX, rockY, rockR } = this, p = pad || 0;
+      for (let i = 0; i < rockX.length; i++) {
+        const dx = x - rockX[i], dy = y - rockY[i], rr = rockR[i] + p;
         if (dx * dx + dy * dy < rr * rr) return true;
       }
       return false;
@@ -294,59 +422,12 @@
 
     // Is (x,y) inside any bog?
     _inHazard(x, y) {
-      for (let i = 0; i < this.hazards.length; i++) {
-        const hz = this.hazards[i];
-        const dx = x - hz.x, dy = y - hz.y;
-        if (dx * dx + dy * dy < hz.radius * hz.radius) return true;
+      const { poolX, poolY, poolR } = this;
+      for (let i = 0; i < poolX.length; i++) {
+        const dx = x - poolX[i], dy = y - poolY[i];
+        if (dx * dx + dy * dy < poolR[i] * poolR[i]) return true;
       }
       return false;
-    }
-
-    _atWater(x, y) {
-      const reach = this.cfg.drinkReach;
-      for (let i = 0; i < this.hazards.length; i++) {
-        const h = this.hazards[i], dx = x - h.x, dy = y - h.y, r = h.radius + reach;
-        if (dx * dx + dy * dy < r * r) return true;
-      }
-      return false;
-    }
-
-    // Is the line of sight from (x0,y0) to (x1,y1) blocked by a rock?
-    _blocked(x0, y0, x1, y1) {
-      for (let i = 0; i < this.rocks.length; i++) {
-        const r = this.rocks[i];
-        if (segHitsCircle(x0, y0, x1, y1, r.x, r.y, r.radius)) return true;
-      }
-      return false;
-    }
-
-    // How far a ray from (x,y) along unit direction (dx,dy) travels before it
-    // hits terrain: a rock, the edge of a bog, or an arena wall. Powers the
-    // obstacle vision channel, so agents can SEE the terrain they must avoid
-    // rather than only discovering it by collision. A bog the agent is already
-    // wading in is skipped — the in-hazard body sense covers that, and skipping
-    // it keeps the channel directional (which way OUT is shorter).
-    _terrainRay(x, y, dx, dy, range) {
-      let best = range;
-      if (dx > 1e-9) best = Math.min(best, (this.w - x) / dx);
-      else if (dx < -1e-9) best = Math.min(best, -x / dx);
-      if (dy > 1e-9) best = Math.min(best, (this.h - y) / dy);
-      else if (dy < -1e-9) best = Math.min(best, -y / dy);
-
-      const test = (c, skipIfInside) => {
-        const fx = x - c.x, fy = y - c.y;
-        const b = fx * dx + fy * dy;
-        const cc = fx * fx + fy * fy - c.radius * c.radius;
-        if (cc <= 0) { if (!skipIfInside) best = 0; return; }
-        if (b > 0) return; // circle is behind the ray
-        const disc = b * b - cc;
-        if (disc < 0) return;
-        const t = -b - Math.sqrt(disc);
-        if (t >= 0 && t < best) best = t;
-      };
-      for (let i = 0; i < this.rocks.length; i++) test(this.rocks[i], false);
-      for (let i = 0; i < this.hazards.length; i++) test(this.hazards[i], true);
-      return best < 0 ? 0 : best;
     }
 
     // A random point clear of terrain. Prefers a spot outside rocks AND bogs;
@@ -363,172 +444,167 @@
       return { x: NN.random() * this.w, y: NN.random() * this.h };
     }
 
-    _rebuildGrids() {
-      this.agentGrid.clear();
-      for (let i = 0; i < this.agents.length; i++) {
-        const a = this.agents[i];
-        if (a.alive) this.agentGrid.insert(a, a.x, a.y);
+    // Sort the living into ANIMALS.
+    _indexAnimals() {
+      const list = this.agents, n = list.length;
+      ANIMALS.begin(this.w, this.h, n);
+      for (let i = 0; i < n; i++) { const a = list[i]; if (a.alive) ANIMALS.count(i, a.x, a.y); }
+      ANIMALS.order();
+      for (let i = 0; i < n; i++) {
+        const a = list[i];
+        if (a.alive) ANIMALS.put(i, a.x, a.y, a.radius / a.baseRadius, a.type === 'predator' ? 0 : 1, this._mateKey(a));
+        else ANIMALS.place[i] = -1;
       }
-      this.foodGrid.clear();
-      for (let i = 0; i < this.food.length; i++) {
-        const f = this.food[i];
-        if (f.active) this.foodGrid.insert(f, f.x, f.y);
+    }
+
+    // Sort the growing plants into PLANTS.
+    _indexPlants() {
+      const list = this.food, n = list.length;
+      PLANTS.begin(this.w, this.h, n);
+      for (let i = 0; i < n; i++) { const f = list[i]; if (f.active) PLANTS.count(i, f.x, f.y); }
+      PLANTS.order();
+      for (let i = 0; i < n; i++) {
+        const f = list[i];
+        if (f.active) PLANTS.put(i, f.x, f.y, 1, 2, NONE); else PLANTS.place[i] = -1;
       }
     }
 
     // ---- sensing -----------------------------------------------------------
 
-    // Build the input vector for one agent: for each vision sector, the
-    // strongest predator / prey / food / obstacle signal, then five body/danger
-    // senses — hunger, over-fullness, own speed, whether it's wading through a
-    // bog, and how close the nearest predator is. Rocks occlude vision, bigger
-    // bodies are easier to spot, and the two species have very different eyes:
-    // prey see almost all the way around but not far; predators see a narrow,
-    // long cone straight ahead.
-    sense(agent) {
-      const cfg = this.cfg;
-      const isPred = agent.type === 'predator';
-      // Night shortens sight, less so for hunters.
-      const dark = this.darkness();
-      const range = (isPred ? cfg.predVisionRange : cfg.visionRange) * (1 - dark * (isPred ? cfg.nightPred : cfg.nightPrey));
-      const fov = isPred ? cfg.predFov : cfg.preyFov;
-      const sectors = cfg.visionSectors, chans = cfg.visionChannels;
-      const sectorW = fov / sectors, half = fov / 2;
-      const n = sectors * chans;
-      let S = agent.sensors;
-      if (!S) {
-        S = agent.sensors = {
-          vals: new Float32Array(n), angs: new Float32Array(n),
-          hx: new Float32Array(n), hy: new Float32Array(n),
-          range, sectors, chans, sectorW, half,
-        };
+    // Look around from a spot. Each vision sector reports the strongest sign of a
+    // predator, of prey and of a plant, and how close the nearest obstacle is.
+    // Rocks hide what is behind them and bigger bodies are easier to spot. Also
+    // finds the nearest animal whose mate key is `wanted`, in any direction, and
+    // what the ground is like. Fills the scene and VIEW; needs fresh indexes, and
+    // this world's land brought in.
+    _see(ax, ay, heading, eye, range, wanted) {
+      const M = Kernel.M, I = Kernel.I, V = VIEW, cfg = this.cfg;
+      if (eyeInUse !== eye) {
+        eyeInUse = eye;
+        for (let k = 0; k < 4; k++) M[SCENE + S.EDGE + k] = eye.edge[k];
+        for (let k = 0; k < 8; k++) { M[SCENE + S.RAYCOS + k] = eye.cos[k]; M[SCENE + S.RAYSIN + k] = eye.sin[k]; }
+        I[SCENE + S.EDGES] = -eye.n; I[SCENE + S.LEFT] = eye.left; I[SCENE + S.RIGHT] = eye.right;
       }
-      S.range = range;
-      const vals = S.vals, angs = S.angs;
-      vals.fill(0);
-      const ax = agent.x, ay = agent.y, heading = agent.heading, range2 = range * range;
-      // Only terrain within sight can block or be seen; test against just that.
-      const allRocks = this.rocks, allHazards = this.hazards;
-      const nearby = (c) => {
-        const dx = c.x - ax, dy = c.y - ay, r = range + c.radius;
-        return dx * dx + dy * dy < r * r;
-      };
-      this.rocks = allRocks.filter(nearby);
-      this.hazards = allHazards.filter(nearby);
-      const hasRocks = this.rocks.length > 0;
+      V.cos = Math.cos(heading); V.sin = Math.sin(heading);
+      M[SCENE + S.AX] = ax; M[SCENE + S.AY] = ay;
+      M[SCENE + S.COS] = V.cos; M[SCENE + S.SIN] = V.sin;
+      M[SCENE + S.RANGE] = range; M[SCENE + S.RANGE2] = range * range; M[SCENE + S.PER] = 1 / range;
+      M[SCENE + S.W] = this.w; M[SCENE + S.H] = this.h;
+      I[SCENE + S.WANTED] = wanted; I[SCENE + S.MATE] = -1; M[SCENE + S.MATE2] = range * range;
 
-      let mate = null, mateD = range2;
-      const wantsMate = this._canBreed(agent);
-      const consider = (ox, oy, channel, sizeFactor) => {
-        const dx = ox - ax, dy = oy - ay;
-        const d2 = dx * dx + dy * dy;
-        if (d2 > range2 || d2 === 0) return;
-        const ang = wrapAngle(Math.atan2(dy, dx) - heading);
-        if (ang < -half || ang > half) return;
-        let sec = ((ang + half) / sectorW) | 0;
-        if (sec >= sectors) sec = sectors - 1;
-        let intensity = (1 - Math.sqrt(d2) / range) * sizeFactor; // nearer/bigger = stronger
-        if (intensity > 1) intensity = 1;
-        const idx = sec * chans + channel;
-        // Only pay for the rock occlusion test on a would-be new strongest.
-        if (intensity > vals[idx]) {
-          if (hasRocks && this._blocked(ax, ay, ox, oy)) return;
-          vals[idx] = intensity;
-          angs[idx] = ang;
-          S.hx[idx] = ox; S.hy[idx] = oy;
-        }
-      };
+      // Only land within sight can block or be seen, so first list just that.
+      const span = LAND.room * 4;
+      const rocks = Kernel.near(SCENE * 4, LAND.ROCKS * 4, span, LAND.rocks, 0);
+      const toRock = M[SCENE + S.GAP];
+      const all = Kernel.near(SCENE * 4, LAND.POOLS * 4, span, LAND.pools, rocks);
+      V.water = M[SCENE + S.GAP]; V.waterX = M[SCENE + S.GAPX]; V.waterY = M[SCENE + S.GAPY];
+      V.cover = toRock < cfg.coverPad; V.marsh = V.water < 0; V.shore = V.water < cfg.drinkReach;
+      // Obstacles: one ray down the middle of each sector, to the nearest rock,
+      // marsh or wall. A marsh the animal is already wading in is skipped, which
+      // keeps the rays telling it which way out is shorter.
+      Kernel.rays(SCENE * 4, toRock <= 0 ? 0 : range, all);
+      ANIMALS.scan(ax, ay, range, rocks);
+      PLANTS.scan(ax, ay, range, rocks);
+      V.mate = I[SCENE + S.MATE]; V.mateD = Math.sqrt(M[SCENE + S.MATE2]);
+    }
 
-      this.agentGrid.forEach(ax, ay, range, (o) => {
-        if (o === agent || !o.alive) return;
-        consider(o.x, o.y, o.type === 'predator' ? 0 : 1, o.radius / o.baseRadius);
-        if (wantsMate && o.type === agent.type && this._compatible(agent, o) && this._canBreed(o)) {
-          const dx = o.x - ax, dy = o.y - ay, d2 = dx * dx + dy * dy;
-          if (d2 < mateD) { mateD = d2; mate = o; }
-        }
-      });
-      // Predators don't eat plants, but the channel still tells them where prey gather.
-      this.foodGrid.forEach(ax, ay, range, (f) => {
-        if (f.active) consider(f.x, f.y, 2, 1);
-      });
+    // How far a species can see right now. Night shortens sight, less so for hunters.
+    _sight(type, dark) {
+      const c = this.cfg;
+      return type === 'predator' ? c.predVisionRange * (1 - dark * c.nightPred) : c.visionRange * (1 - dark * c.nightPrey);
+    }
 
-      // Obstacle channel: one ray down the centre of each sector, reporting how
-      // close the nearest rock / bog / wall is in that direction.
-      for (let s = 0; s < sectors; s++) {
-        const ang = heading - half + (s + 0.5) * sectorW;
-        const dirx = Math.cos(ang), diry = Math.sin(ang);
-        const d = this._terrainRay(ax, ay, dirx, diry, range);
-        if (d < range) {
-          const idx = s * chans + 3;
-          vals[idx] = 1 - d / range;
-          S.hx[idx] = ax + dirx * d; S.hy[idx] = ay + diry * d;
-        }
+    // Fill the ears of the i-th animal's brain: what it sees, then its body and
+    // danger senses. The two species see very differently: prey almost all the way
+    // around but not far, predators a narrow, long cone straight ahead.
+    sense(a, i, range, dark) {
+      const cfg = this.cfg, isPred = a.type === 'predator', V = VIEW, A = ANIMALS;
+      this._see(a.x, a.y, a.heading, isPred ? this.eyes.predator : this.eyes.prey, range, this._partnerKey(Kernel.I[A.KEY + A.place[i]]));
+      A.marsh[i] = V.marsh ? 1 : 0;
+      A.shore[i] = V.shore ? 1 : 0;
+
+      const M = Kernel.M, chans = cfg.visionChannels, ear = a.brain.ear, n = ear + cfg.visionSectors * chans;
+      for (let k = ear, from = SCENE + S.VAL; k < n; k++, from++) M[k] = M[from];
+      // Strongest predator sighting, and strongest sighting of a meal. Predators
+      // don't eat plants, but seeing them still tells where prey gather.
+      let threat = 0, threatAt = 0, target = 0, targetAt = 0;
+      for (let t = ear, m = ear + (isPred ? 1 : 2); t < n; t += chans, m += chans) {
+        if (M[t] > threat) { threat = M[t]; threatAt = t - ear; }
+        if (M[m] > target) { target = M[m]; targetAt = m - ear; }
       }
+      const toTarget = target ? this._bearing(a, targetAt, isPred ? ANIMALS : PLANTS) : NOWHERE;
+      const targetSide = toTarget.side, targetAhead = toTarget.ahead;
+      const toThreat = threat ? this._bearing(a, threatAt, ANIMALS) : NOWHERE;
 
-      // Strongest predator sighting, and strongest sighting of a meal.
-      const mealChan = isPred ? 1 : 2;
-      let threat = 0, threatAng = 0, target = 0, targetAng = 0;
-      for (let s = 0; s < sectors; s++) {
-        const t = s * chans, m = t + mealChan;
-        if (vals[t] > threat) { threat = vals[t]; threatAng = angs[t]; }
-        if (vals[m] > target) { target = vals[m]; targetAng = angs[m]; }
-      }
-      const closing = (now, before) => {
-        if (now === 0 || before === 0) return 0;
-        const v = (now - before) * cfg.closingGain;
-        return v > 1 ? 1 : v < -1 ? -1 : v;
-      };
-
-      const input = agent.input;
-      input.set(vals, 0);
-      let hunger = (cfg.fullEnergy - agent.energy) / cfg.fullEnergy; // 1 = starving
-      hunger = hunger < 0 ? 0 : hunger > 1 ? 1 : hunger;
-      let fullness = (agent.energy - cfg.fullEnergy) / (cfg.lethalEnergy - cfg.fullEnergy);
-      fullness = fullness < 0 ? 0 : fullness > 1 ? 1 : fullness; // 1 = about to gorge
-      input[n] = hunger;
-      input[n + 1] = fullness;
-      input[n + 2] = agent.speed / agent.maxSpeed;
-      input[n + 3] = this._inHazard(ax, ay) ? 1 : 0;
-      input[n + 4] = threat;
-      input[n + 5] = target ? Math.sin(targetAng) : 0;
-      input[n + 6] = target ? Math.cos(targetAng) : 0;
-      input[n + 7] = closing(target, agent.targetSense);
-      input[n + 8] = threat ? Math.sin(threatAng) : 0;
-      input[n + 9] = threat ? Math.cos(threatAng) : 0;
-      input[n + 10] = closing(threat, agent.threat);
-      input[n + 11] = agent.lastOutput[0];
-      input[n + 12] = this._inRock(ax, ay, cfg.coverPad) ? 1 : 0;
+      M[n] = clamp01((cfg.fullEnergy - a.energy) / cfg.fullEnergy); // hunger, 1 = starving
+      M[n + 1] = clamp01((a.energy - cfg.fullEnergy) / (cfg.lethalEnergy - cfg.fullEnergy)); // 1 = about to gorge
+      M[n + 2] = a.speed / a.maxSpeed;
+      M[n + 3] = V.marsh ? 1 : 0;
+      M[n + 4] = threat;
+      M[n + 5] = targetSide;
+      M[n + 6] = targetAhead;
+      M[n + 7] = closing(target, a.targetSense, cfg.closingGain);
+      M[n + 8] = toThreat.side;
+      M[n + 9] = toThreat.ahead;
+      M[n + 10] = closing(threat, a.threat, cfg.closingGain);
+      M[n + 11] = a.lastOutput[0];
+      M[n + 12] = V.cover ? 1 : 0;
 
       // Animals smell water from afar, over rocks and all.
-      let wa = 0, wn = 0;
-      if (cfg.thirst) {
-        let best = 1e9, spot = null;
-        for (const h of allHazards) {
-          const d = Math.hypot(h.x - ax, h.y - ay) - h.radius;
-          if (d < best) { best = d; spot = h; }
-        }
-        if (spot) {
-          wa = Math.atan2(spot.y - ay, spot.x - ax) - heading;
-          wn = best < 0 ? 1 : Math.max(cfg.waterSmellMin, 1 - best / cfg.waterSmell);
-        }
+      let near = 0, waterSide = 0, waterAhead = 0;
+      if (cfg.thirst && V.water < Infinity) {
+        near = V.water < 0 ? 1 : Math.max(cfg.waterSmellMin, 1 - V.water / cfg.waterSmell);
+        const d = Math.sqrt(V.waterX * V.waterX + V.waterY * V.waterY) || 1;
+        waterSide = (V.waterY * V.cos - V.waterX * V.sin) / d;
+        waterAhead = (V.waterX * V.cos + V.waterY * V.sin) / d;
       }
-      input[n + 13] = cfg.thirst ? 1 - agent.water : 0;
-      input[n + 14] = wn ? Math.sin(wa) : 0;
-      input[n + 15] = wn ? Math.cos(wa) : 0;
-      input[n + 16] = wn;
-      input[n + 17] = dark;
-      input[n + 18] = cfg.stamina ? 1 - agent.stamina : 0;
-      const ma = mate ? Math.atan2(mate.y - ay, mate.x - ax) - heading : 0;
-      input[n + 19] = mate ? Math.sin(ma) : 0;
-      input[n + 20] = mate ? Math.cos(ma) : 0;
-      input[n + 21] = mate ? 1 - Math.sqrt(mateD) / range : 0;
-      agent.waterSense = wn;
+      M[n + 13] = cfg.thirst ? 1 - a.water : 0;
+      M[n + 14] = waterSide;
+      M[n + 15] = waterAhead;
+      M[n + 16] = near;
+      M[n + 17] = dark;
+      M[n + 18] = cfg.stamina ? 1 - a.stamina : 0;
+      let mateSide = 0, mateAhead = 0, mateNear = 0;
+      if (V.mate >= 0) {
+        const dx = M[A.X + V.mate] - a.x, dy = M[A.Y + V.mate] - a.y;
+        mateSide = (dy * V.cos - dx * V.sin) / V.mateD;
+        mateAhead = (dx * V.cos + dy * V.sin) / V.mateD;
+        mateNear = 1 - V.mateD / range;
+      }
+      M[n + 19] = mateSide;
+      M[n + 20] = mateAhead;
+      M[n + 21] = mateNear;
 
-      this.rocks = allRocks;
-      this.hazards = allHazards;
-      agent.threat = threat;
-      agent.targetSense = target;
-      return input;
+      a.waterSense = near;
+      a.threat = threat;
+      a.targetSense = target;
+    }
+
+    // Which way the thing seen in one cell of the scene lies: the sine and cosine
+    // of its angle from straight ahead. The object is reused by the next call.
+    _bearing(a, cell, list) {
+      const M = Kernel.M, p = Kernel.I[SCENE + S.WHO + cell];
+      const dx = M[list.X + p] - a.x, dy = M[list.Y + p] - a.y, d = Math.sqrt(dx * dx + dy * dy) || 1;
+      BEARING.side = (dy * VIEW.cos - dx * VIEW.sin) / d;
+      BEARING.ahead = (dx * VIEW.cos + dy * VIEW.sin) / d;
+      return BEARING;
+    }
+
+    // What an animal sees from where it is now, for drawing.
+    look(a) {
+      LAND.bring(this);
+      this._indexAnimals();
+      this._indexPlants();
+      const eye = this.eyes[a.type], range = this._sight(a.type, this.darkness());
+      this._see(a.x, a.y, a.heading, eye, range, NEVER);
+      const M = Kernel.M, chans = this.cfg.visionChannels, signs = [];
+      for (let k = 0; k < this.cfg.visionSectors * chans; k++) {
+        const kind = k % chans, strength = M[SCENE + S.VAL + k];
+        if (kind === 3 || !strength) continue; // obstacles aren't drawn
+        const list = kind === 2 ? PLANTS : ANIMALS, p = Kernel.I[SCENE + S.WHO + k];
+        signs.push({ kind, strength, x: M[list.X + p], y: M[list.Y + p] });
+      }
+      return { signs, range, half: eye.half };
     }
 
     // 0 in daylight, 1 in the middle of the night.
@@ -549,29 +625,43 @@
       return a.alive && a.cooldown <= 0 && !a.unborn && a.age >= cfg.reproMinAge &&
         a.energy >= (a.type === 'prey' ? cfg.preyReproEnergy : cfg.predReproEnergy);
     }
-    _compatible(a, b) { return !this.cfg.sexes || a.sex !== b.sex; }
+    // NONE for an animal that can't breed now. Otherwise a number for its species
+    // and, in a world with sexes, its sex in the last bit.
+    _mateKey(a) {
+      if (!this._canBreed(a)) return NONE;
+      return (a.type === 'predator' ? 0 : 2) + (this.cfg.sexes && a.sex === 'm' ? 1 : 0);
+    }
+    // The key of those it can pair with: the other sex, if there are sexes.
+    _partnerKey(key) { return key === NONE ? NEVER : this.cfg.sexes ? key ^ 1 : key; }
 
     // ---- one simulation step ----------------------------------------------
 
     step() {
-      const cfg = this.cfg;
+      const cfg = this.cfg, agents = this.agents, count = agents.length;
       const learnParams = {
         rate: cfg.learnRate, criticRate: cfg.learnCriticRate, gamma: cfg.learnGamma,
         trace: cfg.learnTrace, anchor: cfg.learnAnchor,
       };
-      this._rebuildGrids();
+      const dark = this.darkness();
+      const sight = { predator: this._sight('predator', dark), prey: this._sight('prey', dark) };
+
+      // Body condition drives size: skinny when starving, obese when over-full.
+      for (let i = 0; i < count; i++) {
+        const a = agents[i];
+        a.radius = a.baseRadius * (cfg.bodyCondition ? bodyRadiusMult(a.energy, cfg) : 1);
+      }
+      LAND.bring(this);
+      this._indexAnimals();
+      this._indexPlants();
 
       // Phase 1: every agent senses and thinks against the SAME snapshot of
       // the world, so update order gives nobody fresher information.
-      for (let i = 0; i < this.agents.length; i++) {
-        const a = this.agents[i];
+      for (let i = 0; i < count; i++) {
+        const a = agents[i];
         if (!a.alive) continue;
 
-        // Body condition drives size: skinny when starving, obese when over-full.
-        a.radius = a.baseRadius * (cfg.bodyCondition ? bodyRadiusMult(a.energy, cfg) : 1);
-        const oldWater = a.waterSense || 0;
-        const oldTarget = a.targetSense, oldThreat = a.threat;
-        const input = this.sense(a);
+        const oldWater = a.waterSense, oldTarget = a.targetSense, oldThreat = a.threat;
+        this.sense(a, i, sight[a.type], dark);
 
         // Exploration anneals with age: juveniles try things, adults mostly
         // use what they know.
@@ -580,7 +670,8 @@
           const f = 1 - a.age / cfg.learnExploreAnneal;
           sigma = cfg.learnExplore * (f > cfg.learnExploreFloor ? f : cfg.learnExploreFloor);
         }
-        const out = a.brain.forward(input, sigma); // [steer, throttle], about [-1, 1]
+        const out = a.brain.forward(null, sigma); // [steer, throttle], about [-1, 1]
+        const steer = out[0], push = out[1];
         if (this.learningOn) {
           // Reward for everything since the last decision. A meal that was just
           // eaten vanishes from sight; that must not read as "lost the meal".
@@ -589,20 +680,22 @@
           if (!a.ate && !a.sated) reward += cfg.learnApproach * (a.targetSense - oldTarget);
           if (a.type === 'prey') reward -= cfg.learnDanger * (a.threat - oldThreat);
           // Thirsty animals are rewarded for nearing water and for drinking.
-          if (cfg.thirst) reward += cfg.learnApproach * (1 - a.water) * ((a.waterSense || 0) - oldWater) + (a.drank || 0);
+          if (cfg.thirst) reward += cfg.learnApproach * (1 - a.water) * (a.waterSense - oldWater) + a.drank;
           a.brain.learn(reward, learnParams);
         } else if (a.brain.primed) a.brain.forget();
         a.prevEnergy = a.energy;
         a.drank = 0;
         a.ate = false;
         a.sated = a.energy >= a.satiated;
-        a.lastOutput[0] = out[0] < -1 ? -1 : out[0] > 1 ? 1 : out[0];
-        a.lastOutput[1] = out[1] < -1 ? -1 : out[1] > 1 ? 1 : out[1];
+        a.lastOutput[0] = steer < -1 ? -1 : steer > 1 ? 1 : steer;
+        a.lastOutput[1] = push < -1 ? -1 : push > 1 ? 1 : push;
       }
 
       // Phase 2: everyone acts on their decision, then pays for it.
-      for (let i = 0; i < this.agents.length; i++) {
-        const a = this.agents[i];
+      const { rockX, rockY, rockR } = this, rocks = rockX.length;
+      let predSteps = 0, preySteps = 0;
+      for (let i = 0; i < count; i++) {
+        const a = agents[i];
         if (!a.alive) continue;
 
         // Steering + throttle. Throttle maps to a minimum-to-max speed band so
@@ -611,7 +704,7 @@
         a.heading = wrapAngle(a.heading + a.lastOutput[0] * a.maxTurn);
         const throttle = (a.lastOutput[1] + 1) / 2; // 0..1
 
-        const inHaz = this._inHazard(a.x, a.y);
+        const inHaz = ANIMALS.marsh[i] === 1; // it has not moved since it looked
         let mult = cfg.bodyCondition ? bodySpeedMult(a.energy, cfg) : 1; // hunger / over-full slows you
         if (a.unborn) mult *= cfg.carrySlow;                     // carrying young slows you
         if (cfg.stamina) {
@@ -621,10 +714,10 @@
         }
         if (cfg.thirst) {
           a.water = Math.max(0, a.water - 1 / cfg.thirstTime);
-          if (a.water < cfg.drinkBelow && this._atWater(a.x, a.y)) {
+          if (a.water < cfg.drinkBelow && ANIMALS.shore[i] === 1) {
             const sip = Math.min(1 - a.water, cfg.drinkRate);
             a.water += sip;
-            a.drank = (a.drank || 0) + sip * cfg.drinkReward;
+            a.drank += sip * cfg.drinkReward;
           }
           if (a.water <= 0) a.energy -= cfg.parchedDrain; // parched
         }
@@ -644,16 +737,15 @@
         if (ny < r) { ny = r; a.heading = -a.heading; }
         else if (ny > this.h - r) { ny = this.h - r; a.heading = -a.heading; }
 
-        for (let k = 0; k < this.rocks.length; k++) {
-          const rock = this.rocks[k];
-          const ddx = nx - rock.x, ddy = ny - rock.y;
-          const md = rock.radius + r;
+        for (let k = 0; k < rocks; k++) {
+          const ddx = nx - rockX[k], ddy = ny - rockY[k];
+          const md = rockR[k] + r;
           const d2 = ddx * ddx + ddy * ddy;
           if (d2 < md * md && d2 > 1e-6) {
             const d = Math.sqrt(d2);
             const nxn = ddx / d, nyn = ddy / d;   // outward surface normal
-            nx = rock.x + nxn * md;               // push back to the surface
-            ny = rock.y + nyn * md;
+            nx = rockX[k] + nxn * md;             // push back to the surface
+            ny = rockY[k] + nyn * md;
             const vx = Math.cos(a.heading), vy = Math.sin(a.heading);
             const dot = vx * nxn + vy * nyn;
             a.heading = Math.atan2(vy - 2 * dot * nyn, vx - 2 * dot * nxn); // reflect
@@ -666,11 +758,11 @@
         if (a.cooldown > 0) a.cooldown--;
         if (a.handling > 0) a.handling--;
         if (a.type === 'prey') {
-          this.window.preySteps++;
+          preySteps++;
           a.energy -= cfg.moveCostPrey * (cfg.idleCostPrey + a.speed / a.maxSpeed);
           a.fitness += cfg.fitStepPrey; // longevity (spotlight only: survival itself is the selection)
         } else {
-          this.window.predSteps++;
+          predSteps++;
           a.energy -= cfg.baseCostPred + cfg.moveCostPred * (a.speed / a.maxSpeed);
           a.fitness += cfg.fitStepPred;
         }
@@ -690,7 +782,10 @@
         }
       }
 
-      this._rebuildGrids();  // positions changed; contact queries need fresh buckets
+      this.window.preySteps += preySteps;
+      this.window.predSteps += predSteps;
+
+      this._indexAnimals();  // everyone has moved
       this.handleEating();
       if (this.breedingOn) this.reproduce(); // continuous, energy-driven sexual breeding
       this.immigrate();      // occasional wanderers from the wider forest
@@ -731,7 +826,7 @@
         const p = pick(), q = pick();
         const genome = NN.crossover(p.genome, q.genome, layers);
         NN.mutate(genome, cfg.mutationRate, cfg.mutationAmount, layers);
-        const brain = new NN.NeuralNet(layers).fromGenome(genome);
+        const brain = new NN.NeuralNet(layers, genome);
         const hue = p.hue;
         // Wanderers arrive at the edge, as if walking in from the treeline.
         const s = this._edgeSpot(type === 'predator' ? 11 : 9);
@@ -782,57 +877,68 @@
     }
 
     handleEating() {
-      const cfg = this.cfg;
-
-      for (let i = 0; i < this.agents.length; i++) {
-        const p = this.agents[i];
+      const agents = this.agents;
+      for (let i = 0; i < agents.length; i++) {
+        const p = agents[i];
         if (p.type !== 'predator' || !p.alive) continue;
-        if (p.energy >= p.satiated || p.handling > 0) continue; // fed, or busy with its last catch
-        // Reach covers the fattest possible prey body plus a contact pad, with
-        // a margin for the movement since the grid was rebuilt.
-        this.agentGrid.forEach(p.x, p.y, p.radius + 14, (q) => {
-          if (q.type !== 'prey' || !q.alive) return;
-          if (p.energy >= p.satiated || p.handling > 0) return;
-          const dx = q.x - p.x, dy = q.y - p.y;
-          const r = p.radius + q.radius + cfg.killReach;
-          if (dx * dx + dy * dy < r * r) {
-            if (this._inRock(q.x, q.y, cfg.coverPad)) return; // safe against cover
-            q.alive = false;
-            q.wasEaten = true;
-            p.kills++;
-            p.ate = true;
-            this.window.kills++;
-            p.fitness += cfg.fitCatch;
-            p.energy += cfg.preyEnergyOnKill; // no cap — over-eating is possible
-            p.handling = cfg.handlingSteps;   // must eat this one before the next
-            p.digest = cfg.digestSteps;       // a fresh meal slows you down
-            this.totalKills++;
-            this._addFx(q.x, q.y, 'kill');
-          }
-        });
+        if (p.energy < p.satiated && p.handling <= 0) this._hunt(p); // else fed, or busy with its last catch
       }
+      for (let i = 0; i < agents.length; i++) {
+        const q = agents[i];
+        if (q.type === 'prey' && q.alive && q.energy < q.satiated) this._graze(q); // the full leave the rest be
+      }
+    }
 
-      for (let j = 0; j < this.agents.length; j++) {
-        const q = this.agents[j];
-        if (q.type !== 'prey' || !q.alive) continue;
-        if (q.energy >= q.satiated) continue; // full: leaves the rest of the food be
-        this.foodGrid.forEach(q.x, q.y, q.radius + 8, (food) => {
-          if (!food.active) return;
-          if (q.energy >= q.satiated) return;   // sated mid-graze — stop foraging
-          const dx = food.x - q.x, dy = food.y - q.y;
-          const r = q.radius + food.radius;
-          if (dx * dx + dy * dy < r * r) {
-            food.active = false;
-            q.foodEaten++;
-            q.ate = true;
-            this.window.forage++;
-            q.fitness += cfg.fitMeal;
-            q.energy += cfg.foodEnergy; // no cap — over-eating is possible
-            q.digest = cfg.digestSteps;
-            this.totalForage++;
-            if (!this.hidden && Math.random() < 0.5) this._addFx(food.x, food.y, 'eat');
-          }
-        });
+    // A hungry predator takes the first prey it touches that isn't in cover.
+    _hunt(p) {
+      const cfg = this.cfg, A = ANIMALS, M = Kernel.M, I = Kernel.I;
+      const far = p.radius + cfg.killReach + cfg.baseRadiusPrey * Math.max(1, cfg.bodySizeMax); // the fattest prey
+      const c0 = A.col(p.x - far), c1 = A.col(p.x + far), r1 = A.row(p.y + far);
+      for (let row = A.row(p.y - far); row <= r1; row++) {
+        for (let k = A.first(row, c0), end = A.first(row, c1 + 1); k < end; k++) {
+          if (I[A.KIND + k] !== 1) continue;
+          const dx = M[A.X + k] - p.x, dy = M[A.Y + k] - p.y, d2 = dx * dx + dy * dy;
+          if (d2 >= far * far) continue;
+          const q = this.agents[A.who[k]], r = p.radius + q.radius + cfg.killReach;
+          if (d2 >= r * r || this._inRock(q.x, q.y, cfg.coverPad)) continue; // out of reach, or safe against cover
+          I[A.KIND + k] = GONE;
+          q.alive = false;
+          q.wasEaten = true;
+          p.kills++;
+          p.ate = true;
+          this.window.kills++;
+          p.fitness += cfg.fitCatch;
+          p.energy += cfg.preyEnergyOnKill; // no cap — over-eating is possible
+          p.handling = cfg.handlingSteps;   // must eat this one before the next
+          p.digest = cfg.digestSteps;       // a fresh meal slows you down
+          this.totalKills++;
+          this._addFx(q.x, q.y, 'kill');
+          if (p.energy >= p.satiated || p.handling > 0) return;
+        }
+      }
+    }
+
+    // A hungry prey eats every plant it touches until it is full.
+    _graze(q) {
+      const cfg = this.cfg, P = PLANTS, M = Kernel.M, I = Kernel.I, r = q.radius + cfg.plantRadius;
+      const c0 = P.col(q.x - r), c1 = P.col(q.x + r), r1 = P.row(q.y + r);
+      for (let row = P.row(q.y - r); row <= r1; row++) {
+        for (let k = P.first(row, c0), end = P.first(row, c1 + 1); k < end; k++) {
+          const dx = M[P.X + k] - q.x, dy = M[P.Y + k] - q.y;
+          if (dx * dx + dy * dy >= r * r || I[P.KIND + k] === GONE) continue;
+          I[P.KIND + k] = GONE;
+          const food = this.food[P.who[k]];
+          food.active = false;
+          q.foodEaten++;
+          q.ate = true;
+          this.window.forage++;
+          q.fitness += cfg.fitMeal;
+          q.energy += cfg.foodEnergy; // no cap — over-eating is possible
+          q.digest = cfg.digestSteps;
+          this.totalForage++;
+          if (!this.hidden && Math.random() < 0.5) this._addFx(food.x, food.y, 'eat');
+          if (q.energy >= q.satiated) return; // sated mid-graze — stop foraging
+        }
       }
     }
 
@@ -864,50 +970,43 @@
     // There are no population caps and no floor: numbers are limited only by
     // food and predation, and a species that can't find partners dwindles away.
     reproduce() {
-      const cfg = this.cfg;
+      const cfg = this.cfg, agents = this.agents, A = ANIMALS;
       const newborns = [];
-      const paired = new Set();
+      // Nobody has moved since they were sorted, but eating has changed who is
+      // well fed (and the caught are marked GONE already).
+      for (let i = 0; i < agents.length; i++) {
+        if (A.place[i] >= 0) Kernel.I[A.KEY + A.place[i]] = this._mateKey(agents[i]);
+      }
 
-      const eligible = (a) => !paired.has(a) && this._canBreed(a);
+      for (let i = 0; i < agents.length; i++) {
+        const M = Kernel.M, I = Kernel.I; // afresh, as a birth can move them
+        const at = A.place[i];
+        if (at < 0 || I[A.KEY + at] === NONE) continue; // dead, not ready, or already paired
+        const a = agents[i], isPrey = a.type === 'prey', kind = I[A.KIND + at];
 
-      // Chance this pairing yields a child given local crowding of its own
-      // kind: 1 when uncrowded, tapering to 0 as neighbours exceed comfort+span.
-      const breedChance = (a) => {
-        const isPrey = a.type === 'prey';
-        const cr = isPrey ? cfg.preyCrowdRadius : cfg.predCrowdRadius;
-        const cr2 = cr * cr;
-        let n = 0;
-        this.agentGrid.forEach(a.x, a.y, cr, (b) => {
-          if (b !== a && b.alive && b.type === a.type) {
-            const dx = b.x - a.x, dy = b.y - a.y;
-            if (dx * dx + dy * dy <= cr2) n++;
-          }
-        });
+        // One search finds both the nearest willing partner in mating range and
+        // how crowded it is here with animals of its own kind.
+        const reachOut = isPrey ? cfg.matingRadius : cfg.predMatingRadius;
+        const crowd = isPrey ? cfg.preyCrowdRadius : cfg.predCrowdRadius;
+        const crowd2 = crowd * crowd, far = Math.max(reachOut, crowd), wanted = this._partnerKey(I[A.KEY + at]);
+        // Crowding may cost this animal its chance to breed this step: certain
+        // when uncrowded, tapering to never as neighbours exceed comfort + span.
         const comfort = isPrey ? cfg.preyCrowdComfort : cfg.predCrowdComfort;
         const span = isPrey ? cfg.preyCrowdSpan : cfg.predCrowdSpan;
-        if (n <= comfort) return 1;
-        const c = 1 - (n - comfort) / span;
-        return c < 0 ? 0 : c;
-      };
-
-      for (let i = 0; i < this.agents.length; i++) {
-        const a = this.agents[i];
-        if (!eligible(a)) continue;
-        const isPrey = a.type === 'prey';
-        const radius = isPrey ? cfg.matingRadius : cfg.predMatingRadius;
-
-        // Crowding may cost this animal its chance to breed this step.
-        if (NN.random() >= breedChance(a)) continue;
-
-        // Find the nearest eligible partner of the same species.
-        let mate = null, bestD = radius * radius;
-        this.agentGrid.forEach(a.x, a.y, radius, (b) => {
-          if (b === a || b.type !== a.type || !this._compatible(a, b) || !eligible(b)) return;
-          const dx = b.x - a.x, dy = b.y - a.y;
-          const d2 = dx * dx + dy * dy;
-          if (d2 < bestD) { bestD = d2; mate = b; }
-        });
-        if (!mate) continue;
+        let near = 0, partner = -1, best = reachOut * reachOut;
+        const c0 = A.col(a.x - far), c1 = A.col(a.x + far), r1 = A.row(a.y + far);
+        search: for (let row = A.row(a.y - far); row <= r1; row++) {
+          for (let k = A.first(row, c0), end = A.first(row, c1 + 1); k < end; k++) {
+            if (I[A.KIND + k] !== kind || k === at) continue;
+            const dx = M[A.X + k] - a.x, dy = M[A.Y + k] - a.y, d2 = dx * dx + dy * dy;
+            if (d2 <= crowd2 && ++near >= comfort + span) break search; // no chance at all
+            if (d2 < best && I[A.KEY + k] === wanted) { best = d2; partner = k; }
+          }
+        }
+        const chance = near <= comfort ? 1 : 1 - (near - comfort) / span;
+        if (partner < 0 || chance <= 0 || NN.random() >= chance) continue;
+        const mate = agents[A.who[partner]];
+        I[A.KEY + at] = I[A.KEY + partner] = NONE;
 
         // The young one's brain: neurons drawn from both parents and mutated, or,
         // with two-parent inheritance off, a mutated copy of one parent's.
@@ -940,7 +1039,6 @@
         a.cooldown = mate.cooldown = isPrey ? cfg.reproCooldown : cfg.predReproCooldown;
         a.offspring++; mate.offspring++;
         a.fitness += cfg.fitYoung; mate.fitness += cfg.fitYoung;
-        paired.add(a); paired.add(mate);
       }
 
       for (let i = 0; i < this.agents.length; i++) {
@@ -960,7 +1058,7 @@
         // Nudge clear of terrain, keeping the young one with its mother.
         cx = mother.x; cy = mother.y;
       }
-      const brain = new NN.NeuralNet(this.cfg.layersFor(mother.type)).fromGenome(young.genome);
+      const brain = new NN.NeuralNet(this.cfg.layersFor(mother.type), young.genome);
       const child = new Agent(mother.type, cx, cy, brain, this.cfg);
       child.energy = child.prevEnergy = young.energy;
       child.hue = young.hue;
@@ -985,7 +1083,11 @@
         if (!food.active) { empty++; continue; }
         food.age++;
         food.life = (food.life || 0) + 1;
-        if (food.life > cfg.foodLifespan && NN.random() < cfg.witherChance) { food.active = false; continue; } // withers
+        if (food.life > cfg.foodLifespan && NN.random() < cfg.witherChance) { // withers
+          food.active = false;
+          Kernel.I[PLANTS.KIND + PLANTS.place[f]] = GONE;
+          continue;
+        }
         if (food.age >= cfg.foodMatureAge && NN.random() < cfg.foodSpreadChance * season) {
           if (this._seedNear(food.x, food.y)) food.age = 0; // rest after seeding
         }
@@ -1006,12 +1108,15 @@
     // ungrazed clump would hoard every plant site while animals starved.
     _seedNear(x, y) {
       const cfg = this.cfg, r2 = cfg.foodCrowdRadius * cfg.foodCrowdRadius;
+      const P = PLANTS, M = Kernel.M, I = Kernel.I, far = cfg.foodCrowdRadius;
+      const c0 = P.col(x - far), c1 = P.col(x + far), r1 = P.row(y + far);
       let near = 0;
-      this.foodGrid.forEach(x, y, cfg.foodCrowdRadius, (f) => {
-        const dx = f.x - x, dy = f.y - y;
-        if (f.active && dx * dx + dy * dy < r2) near++;
-      });
-      if (near > cfg.foodCrowdMax) return false;
+      for (let row = P.row(y - far); row <= r1; row++) {
+        for (let k = P.first(row, c0), end = P.first(row, c1 + 1); k < end; k++) {
+          const dx = M[P.X + k] - x, dy = M[P.Y + k] - y;
+          if (I[P.KIND + k] !== GONE && dx * dx + dy * dy < r2 && ++near > cfg.foodCrowdMax) return false;
+        }
+      }
       const slot = this._freeFoodSlot();
       if (slot < 0) return false;
       for (let t = 0; t < 6; t++) {
@@ -1035,18 +1140,19 @@
     // deaths, and leave a short-lived corpse behind so the renderer can let it
     // fade out instead of blinking away.
     pruneDead() {
-      const keep = [];
+      let kept = 0;
       for (let i = 0; i < this.agents.length; i++) {
         const a = this.agents[i];
-        if (a.alive) { keep.push(a); continue; }
+        if (a.alive) { this.agents[kept++] = a; continue; }
         this.deaths++;
         this._enshrine(a);
+        a.brain.free(); // its memory goes to the next one born
         this.corpses.push({
           x: a.x, y: a.y, heading: a.heading, radius: a.radius, type: a.type,
           eaten: a.wasEaten, ttl: this.cfg.corpseTtl, max: this.cfg.corpseTtl,
         });
       }
-      this.agents = keep;
+      this.agents.length = kept;
 
       // Decay corpses in place; cap the list so a mass die-off can't flood it.
       let w = 0;
@@ -1133,11 +1239,7 @@
     setRules(values) {
       Rules.apply(this.cfg, values);
       if (!this.hazards.length) this.cfg.thirst = false; // nowhere to drink
-      for (const a of this.agents) {
-        a.embody(this.cfg);
-        // The eye's shape is cached per animal; rebuild it at the new range.
-        a.sensors = null;
-      }
+      for (const a of this.agents) a.embody(this.cfg);
       // More or fewer plant sites: grow or shrink the list, living plants first.
       const n = this.cfg.numFood;
       if (this.food.length > n) {
@@ -1151,14 +1253,9 @@
 
     // Everything needed to resume exactly where the world stopped. Typed arrays
     // stay typed arrays (IndexedDB stores them natively).
-    serialize() {
-      const brainOf = (b) => ({
-        w: b.w.slice(), birth: b.birth.slice(), h2: b.activations[2].slice(),
-        trace: b.trace ? b.trace.slice() : null,
-        age: b.age, value: b.value, primed: b.primed, plasticity: b.plasticity,
-      });
+    serialize(room = shelf()) {
       const agent = (a) => {
-        const o = { brain: brainOf(a.brain), lastOutput: a.lastOutput.slice(),
+        const o = { brain: a.brain.save(room), lastOutput: a.lastOutput.slice(),
           unborn: a.unborn && Object.assign({}, a.unborn) };
         for (const k of AGENT_FIELDS) o[k] = a[k];
         return o;
@@ -1175,7 +1272,7 @@
         rocks: this.rocks.map((r) => Object.assign({}, r)),
         hazards: this.hazards.map((h) => Object.assign({}, h)),
         food: this.food.map((f) => Object.assign({}, f)),
-        hall: cloneStock(this.hall), founders: cloneStock(this.founders),
+        hall: cloneStock(this.hall, room), founders: cloneStock(this.founders, room),
         agents: this.agents.filter((a) => a.alive).map(agent),
       };
     }
@@ -1201,15 +1298,14 @@
       if (!this.hazards.length) this.cfg.thirst = false; // nowhere to drink
       this.food = d.food.map((f) => Object.assign({}, f));
       this.landSeed = d.landSeed;
-      this._mapSoil();
-      this.hall = cloneStock(d.hall);
-      this.founders = cloneStock(d.founders);
+      this._mapLand();
+      const own = (n) => new Float32Array(n);
+      this.hall = cloneStock(d.hall, own);
+      this.founders = cloneStock(d.founders, own);
       this.corpses = []; this.fx = [];
+      this.dispose();
       this.agents = d.agents.map((s) => {
-        const b = new NN.NeuralNet(this.cfg.layersFor(s.type));
-        b.w.set(s.brain.w); b.birth.set(s.brain.birth); b.activations[2].set(s.brain.h2);
-        if (s.brain.trace) b.trace = Float32Array.from(s.brain.trace);
-        b.age = s.brain.age; b.value = s.brain.value; b.primed = s.brain.primed; b.plasticity = s.brain.plasticity;
+        const b = new NN.NeuralNet(this.cfg.layersFor(s.type), s.brain.birth).load(s.brain);
         const a = new Agent(s.type, s.x, s.y, b, this.cfg);
         for (const k of AGENT_FIELDS) a[k] = s[k];
         a.unborn = s.unborn ? Object.assign({}, s.unborn) : null;
@@ -1257,5 +1353,6 @@
     return (h + 360) % 360;
   }
 
+  World.shelf = shelf;
   global.World = World;
 })(window);

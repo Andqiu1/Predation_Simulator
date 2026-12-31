@@ -38,6 +38,22 @@
     list: async () => (await tx('readonly', (c) => c.getAll())).sort((a, b) => b.saved - a.saved),
     load: (id) => tx('readonly', (c, b) => b.get(id)),
     save: (card, body) => tx('readwrite', (c, b) => { c.put(card); b.put(body, card.id); }),
+    // For a save handed to another thread, which may arrive late. Does nothing if
+    // a newer save got there first or the world is gone, and keeps whatever Sync
+    // noted on the card in the meantime.
+    saveLate: (card, body) => tx('readwrite', (c, b) => {
+      const rq = c.get(card.id);
+      rq.onsuccess = () => {
+        const now = rq.result;
+        if (!now || now.saved > card.saved) return;
+        for (const k of ['account', 'rev', 'file', 'newer', 'pending']) {
+          if (k in now) card[k] = now[k]; else delete card[k];
+        }
+        if (card.account) card.pending = true;
+        c.put(card);
+        b.put(body, card.id);
+      };
+    }),
     remove: (id) => tx('readwrite', (c, b) => { c.delete(id); b.delete(id); }),
 
     card: (id) => tx('readonly', (c) => c.get(id)),

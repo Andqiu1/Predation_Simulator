@@ -1,12 +1,19 @@
-/* Headless checks: node _test.js */
+/* Headless checks: node _test.js
+ * Or some of them, by a word in their name: node _test.js realism
+ */
 const fs = require('fs');
 const path = require('path');
 const assert = require('assert');
 global.window = global;
-for (const f of ['nn.js', 'agent.js', 'terrain.js', 'rules.js', 'world.js', 'trainer.js', 'pretrained.js']) {
+for (const f of ['kernel.js', 'nn.js', 'agent.js', 'terrain.js', 'rules.js', 'world.js', 'trainer.js', 'pretrained.js']) {
   (0, eval)(fs.readFileSync(path.join(__dirname, 'js', f), 'utf8'));
 }
-const test = (name, fn) => { fn(); console.log('ok  ' + name); };
+const only = process.argv.slice(2);
+const test = (name, fn) => {
+  if (only.length && !only.some((word) => name.includes(word))) return;
+  fn();
+  console.log('ok  ' + name);
+};
 const finger = (w) => JSON.stringify([w.steps, w.births, w.deaths, w.agents.map((a) => [a.id, a.x, a.y, a.energy, a.brain.w[5]])]);
 
 test('a saved world resumes exactly where it stopped', () => {
@@ -31,21 +38,89 @@ test('the same seed grows the same world, watched or not', () => {
 test('learning gradient matches finite differences', () => {
   NN.setSeed(3);
   const L = [5, 4, 3, 2], x = Float32Array.from([0.3, -0.5, 0.8, 0.1, 1]);
-  const n = new NN.NeuralNet(L), g = n.toGenome(), geo = NN.geometry(L);
-  const means = (gen) => { const m = new NN.NeuralNet(L).fromGenome(gen); m.activations[2].set([0.2, -0.4, 0.6]); return Array.from(m.forward(x, 0)); };
-  n.activations[2].set([0.2, -0.4, 0.6]);
-  n.forward(x, 0.3);
+  const remember = (n) => { Kernel.M.set([0.2, -0.4, 0.6], n.at + n.geom.y3); return n; };
+  const n = remember(new NN.NeuralNet(L)), g = n.toGenome(), geo = NN.geometry(L);
+  const means = (gen) => { const m = remember(new NN.NeuralNet(L, gen)), out = Array.from(m.forward(x, 0)); m.free(); return out; };
+  const calm = means(g), noise = Array.from(n.forward(x, 0.3)).map((v, o) => v - calm[o]);
   n.learn(0, { rate: 0, criticRate: 0, gamma: 0.9, trace: 0.9, anchor: 0 });
+  const trace = n.trace;
   for (let i = 0; i < geo.critic; i++) {
     const up = g.slice(), dn = g.slice(); up[i] += 1e-2; dn[i] -= 1e-2;
     const p = means(up), q = means(dn);
-    const num = ((p[0] - q[0]) * n.noise[0] + (p[1] - q[1]) * n.noise[1]) / (up[i] - dn[i]);
-    assert(Math.abs(num - n.trace[i]) < 1e-3, `gene ${i}: ${num} vs ${n.trace[i]}`);
+    const num = ((p[0] - q[0]) * noise[0] + (p[1] - q[1]) * noise[1]) / (up[i] - dn[i]);
+    assert(Math.abs(num - trace[i]) < 1e-3, `gene ${i}: ${num} vs ${trace[i]}`);
   }
 });
 
+test('the kernel and its JavaScript twins grow identical worlds', () => {
+  if (!Kernel.fast) { console.log('    (no WebAssembly here, nothing to compare)'); return; }
+  const rules = { pregnancy: 1, stamina: 1, dayNight: 1, seasons: 1, rocks: 14 };
+  const grow = (set) => {
+    Kernel.use(set);
+    NN.setSeed(31); Agent._next = 1;
+    const w = new World(Rules.apply(Object.create(CONFIG), rules));
+    w.loadPretrained(PRETRAINED);
+    for (let i = 0; i < 400; i++) w.step();
+    const out = JSON.stringify([finger(w), w.agents.map((a) => [Array.from(a.brain.w), Array.from(a.brain.trace)])]);
+    w.dispose();
+    return out;
+  };
+  const twin = grow(Kernel.plain), fast = grow(Kernel.fast);
+  assert(twin === fast);
+});
+
+test('the kernel and its JavaScript twins draw the same lines', () => {
+  if (!Kernel.fast) return;
+  const row = 90, high = 60, size = row * (high + 2), at = Kernel.alloc(size);
+  const draw = (set) => {
+    Kernel.use(set);
+    NN.setSeed(8);
+    const upTo = (n) => Math.floor(NN.random() * n);
+    Kernel.I.fill(-1, at, at + size); // white
+    for (let k = 0; k < 300; k++) {
+      const n = 1 + upTo(3), lo = upTo(40), per = upTo(200000);
+      Kernel.line((at + (1 + upTo(30)) * row) * 4, row * 4, 1 + upTo(30), upTo(row * 65536), upTo(400000) - 200000, lo, lo + upTo(38), n,
+        -upTo(40) * per, upTo(400000) - 200000, per, upTo(600000), upTo(262656), 0xff000000 | upTo(0xffffff));
+    }
+    return Kernel.I.slice(at, at + size);
+  };
+  const twin = draw(Kernel.plain), fast = draw(Kernel.fast);
+  assert(twin.every((v, i) => v === fast[i]));
+  assert(twin.filter((v) => v !== -1).length > 1000, 'hardly anything was drawn');
+  assert(twin.every((v, i) => v === -1 || (i >= row && i < size - row)), 'drew outside its rows');
+  Kernel.free(at, size);
+});
+
+test('the dead give their memory to the newly born', () => {
+  NN.setSeed(12);
+  const w = new World(CONFIG);
+  w.loadPretrained(PRETRAINED);
+  for (let i = 0; i < 1500; i++) w.step();
+  const room = Kernel.M.length, births = w.births;
+  for (let i = 0; i < 1500; i++) w.step();
+  assert(w.births > births + 50);
+  assert(Kernel.M.length <= room * 1.5, 'memory keeps growing');
+  const places = new Set(w.agents.map((a) => a.brain.at));
+  assert.strictEqual(places.size, w.agents.length); // nobody shares
+  w.dispose();
+});
+
+test('a preview shows the animals where the world will have them', () => {
+  const stand = (still, brains) => {
+    NN.setSeed(123);
+    const c = Object.create(CONFIG); c.deferSpawn = true; c.still = still;
+    const w = new World(c);
+    if (brains) w.loadPretrained(PRETRAINED); else w.begin(null);
+    const out = JSON.stringify(w.agents.map((a) => [a.type, a.x, a.y, a.heading, a.sex]));
+    w.dispose();
+    return out;
+  };
+  assert.strictEqual(stand(true, false), stand(false, true));
+  assert.strictEqual(stand(true, false), stand(false, false));
+});
+
 test('genomes survive the text encoding', () => {
-  const g = new NN.NeuralNet(CONFIG.layersFor('prey')).toGenome(), d = NN.decode(NN.encode(g));
+  const g = NN.randomGenome(CONFIG.layersFor('prey')), d = NN.decode(NN.encode(g));
   for (let i = 0; i < g.length; i++) assert(Math.abs(g[i] - d[i]) < 2e-4);
 });
 
@@ -120,7 +195,7 @@ const pair = (w, sexes) => {
   w.agents = w.agents.filter((a) => a.type === 'prey').slice(0, 2);
   w.immigrationOn = false;
   w.agents.forEach((a, i) => { Object.assign(a, { sex: sexes[i], x: 450 + i * 8, y: 300, age: 100, energy: 2, cooldown: 0 }); });
-  w._rebuildGrids();
+  w._indexAnimals();
   w.reproduce();
   return w.agents;
 };
@@ -135,11 +210,11 @@ test('two sexes: only opposite sexes breed, and off means anyone can', () => {
 test('a young one takes whole neurons from both parents, or copies one', () => {
   for (const both of [1, 0]) {
     const [a, b, kid] = pair(make({ bothBrains: both, mutation: 0 }), 'fm');
-    const bl = a.brain.geom.blocks;
+    const bl = a.brain.geom.blocks, from = [a.brain.birth, b.brain.birth], born = kid.brain.birth;
     let fa = 0, fb = 0;
     for (let n = 0; n + 2 < bl.length - 1; n++) {
-      const same = (p) => { for (let i = bl[n]; i < bl[n + 1]; i++) if (Math.abs(p.brain.birth[i] - kid.brain.birth[i]) > 1e-6) return false; return true; };
-      if (same(a)) fa++; else if (same(b)) fb++; else assert.fail('neuron from neither parent');
+      const same = (p) => { for (let i = bl[n]; i < bl[n + 1]; i++) if (Math.abs(p[i] - born[i]) > 1e-6) return false; return true; };
+      if (same(from[0])) fa++; else if (same(from[1])) fb++; else assert.fail('neuron from neither parent');
     }
     assert(both ? fa > 3 && fb > 3 : fa === 0 || fb === 0, fa + '/' + fb);
   }
@@ -150,7 +225,7 @@ test('pregnancy: the female carries, then gives birth', () => {
   const list = pair(w, 'mf');
   assert.strictEqual(list.length, 2);
   assert(list[1].unborn && !list[0].unborn);
-  for (let i = 0; i < CONFIG.gestation; i++) w.reproduce();
+  for (let i = 0; i < CONFIG.gestation; i++) { w._indexAnimals(); w.reproduce(); }
   assert.strictEqual(w.births, 1);
 });
 
@@ -181,9 +256,7 @@ test('night shortens sight, seasons change growth', () => {
   const w = make({ dayNight: 1, seasons: 1 });
   w.steps = w.cfg.dayLength * 0.8;
   assert(w.darkness() > 0.99);
-  w._rebuildGrids();
-  w.sense(w.agents[0]);
-  assert(w.agents[0].sensors.range < w.cfg.predVisionRange * 0.75);
+  assert(w.look(w.agents[0]).range < w.cfg.predVisionRange * 0.75);
   w.steps = w.cfg.yearLength * 0.25; assert(w.season() > 1.7);
   w.steps = w.cfg.yearLength * 0.75; assert(w.season() < 0.3);
 });
@@ -209,7 +282,7 @@ test('a world with every realism switch on resumes exactly', () => {
 
 test('brains widened for new senses act as they did before', () => {
   const L = CONFIG.layersFor('prey'), n = new NN.NeuralNet([41, L[1], L[2], L[3]]);
-  const m = new NN.NeuralNet(L).fromGenome(NN.adapt(n.toGenome(), L));
+  const m = new NN.NeuralNet(L, NN.adapt(n.toGenome(), L));
   const x = new Float32Array(L[0]).map(() => NN.random());
   for (let i = 0; i < 5; i++) {
     const p = n.forward(x, 0), q = m.forward(x, 0);

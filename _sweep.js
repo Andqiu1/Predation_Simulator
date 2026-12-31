@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 global.window = global;
-for (const f of ['nn.js', 'agent.js', 'terrain.js', 'rules.js', 'world.js', 'pretrained.js']) {
+for (const f of ['kernel.js', 'nn.js', 'agent.js', 'terrain.js', 'rules.js', 'world.js', 'pretrained.js']) {
   (0, eval)(fs.readFileSync(path.join(__dirname, 'js', f), 'utf8'));
 }
 const BASE = JSON.parse(JSON.stringify(CONFIG));

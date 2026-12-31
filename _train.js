@@ -10,7 +10,7 @@ const os = require('os');
 const path = require('path');
 const { Worker, isMainThread, parentPort } = require('worker_threads');
 global.window = global;
-for (const f of ['nn.js', 'agent.js', 'terrain.js', 'rules.js', 'world.js', 'trainer.js']) {
+for (const f of ['kernel.js', 'nn.js', 'agent.js', 'terrain.js', 'rules.js', 'world.js', 'trainer.js']) {
   (0, eval)(fs.readFileSync(path.join(__dirname, 'js', f), 'utf8'));
 }
 

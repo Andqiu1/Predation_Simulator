@@ -8,13 +8,17 @@
   const radio = (name) => document.querySelector(`input[name="${name}"]:checked`).value;
   const num = (n) => Math.round(n).toLocaleString();
 
-  const FRAME_BUDGET = 24;      // ms of simulation per drawn frame
+  const STEPS_A_SECOND = 60;    // at speed 1, whatever the screen's refresh rate
+  const FRAME_GAP = 9.5;        // ms: a screen faster than 100 Hz is redrawn every other time
+  const PANEL_GAP = 100;        // ms between updates of the figures and charts
   const AUTOSAVE_MS = 20000;
   const CLOUD_MS = 5 * 60000;   // how often a watched world goes to the cloud
   let world = null;   // the open world, or null on the worlds screen
   let card = null;    // its card: { id, name, land, seed, … }
   let job = null;     // a running quick simulation
   let lastSave = 0, lastPush = 0, dirty = false;
+  let storing = Promise.resolve(); // the last save given to another thread
+  let stale = true;   // something on screen may be out of date
 
   const state = { running: true, speed: 3, showSensors: true, watch: 'predator', chart: 'animals' };
   let draft = {};     // rule values being set up for a new world
@@ -33,16 +37,31 @@
   }
   const randomSeed = () => String(100000 + Math.floor(Math.random() * 900000));
 
+  // Sizes on screen, as reported when they change. Asking for them on every frame
+  // would make the browser lay the page out again each time.
+  const sizes = new WeakMap();
+  const watcher = typeof ResizeObserver === 'function' ? new ResizeObserver((list) => {
+    for (const e of list) sizes.set(e.target, { w: e.contentRect.width, h: e.contentRect.height });
+    stale = true;
+  }) : null;
   // Match a canvas's pixels to its size on screen; draws in CSS pixels.
   function fit(canvas) {
+    if (watcher && !sizes.has(canvas)) {
+      sizes.set(canvas, { w: canvas.clientWidth, h: canvas.clientHeight });
+      watcher.observe(canvas);
+    }
     const dpr = window.devicePixelRatio || 1;
-    const w = canvas.clientWidth, h = canvas.clientHeight;
+    const { w, h } = sizes.get(canvas) || { w: canvas.clientWidth, h: canvas.clientHeight };
     const pw = Math.round(w * dpr), ph = Math.round(h * dpr);
-    if (canvas.width !== pw || canvas.height !== ph) { canvas.width = pw; canvas.height = ph; }
+    // Hidden just now: keep the picture for when it is shown again.
+    if (pw && ph && (canvas.width !== pw || canvas.height !== ph)) { canvas.width = pw; canvas.height = ph; }
     const c = canvas.getContext('2d');
     c.setTransform(dpr, 0, 0, dpr, 0, 0);
-    return { c, w, h };
+    return { c, w, h, dpr };
   }
+
+  // Change a piece of text only if it differs, so the browser has nothing to redo.
+  function setText(node, text) { if (node.textContent !== text) node.textContent = text; }
 
   function notice(text) {
     el('notice').textContent = text || '';
@@ -111,7 +130,7 @@
 
   async function showWorlds(message) {
     const from = card && card.id;
-    world = card = null;
+    leave();
     document.title = 'Predators and Prey';
     el('worldView').hidden = true;
     el('worldsView').hidden = false;
@@ -223,7 +242,7 @@
     if (!el('seed').value) el('seed').value = randomSeed();
     buildRules(el('newRules'), draft, false, (r) => {
       el('preset').value = 'Custom';
-      if (r.start || r.key === 'thirst') preview();
+      if (r.start || r.key === 'thirst') preview(true);
     });
   }
   el('preset').onchange = (e) => { startDraft(Rules.PRESETS[e.target.value], e.target.value); preview(); };
@@ -253,32 +272,35 @@
   }
   function plural(n, word) { n = Math.floor(n); return `${num(n)} ${word}${n === 1 ? '' : 's'}`; }
 
-  function build(rules, seed, brains) {
+  // still: only for its looks, so its animals get no brains.
+  function build(rules, seed, brains, still) {
     NN.setSeed(hashSeed(seed));
-    const w = new World(configFor(rules));
+    const w = new World(Object.assign(configFor(rules), { still: !!still }));
     w.begin(brains || null);
     return w;
   }
 
-  let pending = 0;
-  function preview() {
-    cancelAnimationFrame(pending);
-    pending = requestAnimationFrame(() => {
+  // editing: a slider is being dragged or a seed typed, so more changes are likely.
+  // If the map takes long to draw, wait for a pause.
+  let pending = 0, previewCost = 0;
+  function preview(editing) {
+    clearTimeout(pending);
+    pending = setTimeout(() => {
       if (world) return;
-      const f = fit(el('preview'));
-      if (!f.w) return;
+      const t0 = performance.now();
       if (picked) {
-        Viz.drawStill(f.c, picked.id, picked.map, picked.map.agents, f.w, f.h);
+        Viz.drawStill(el('preview'), picked.map, picked.map.agents);
       } else {
         const seed = el('seed').value.trim();
-        const w = build(draft, seed, null);
-        Viz.drawStill(f.c, [seed, draft.rocks, draft.marsh, draft.thirst].join(), w, w.agents, f.w, f.h);
+        const w = build(draft, seed, null, true);
+        Viz.drawStill(el('preview'), w, w.agents);
         el('newName').placeholder = 'World ' + seed;
       }
-    });
+      previewCost = performance.now() - t0;
+    }, editing && previewCost > 40 ? 150 : 0);
   }
   el('rollBtn').onclick = () => { el('seed').value = randomSeed(); preview(); };
-  el('seed').oninput = preview;
+  el('seed').oninput = () => preview(true);
 
   el('newForm').onsubmit = async (e) => {
     e.preventDefault();
@@ -290,7 +312,9 @@
       if (choice === 'trained') brains = pretrained();
       else if (choice.startsWith('world:')) {
         const k = cards.find((c) => 'world:' + c.id === choice);
-        brains = (await restoreWorld(k)).champions();
+        const source = await restoreWorld(k);
+        brains = source.champions();
+        source.dispose();
       }
       await createWorld(el('newName').value.trim() || `World ${seed}`, rules, seed, brains);
       el('newName').value = '';
@@ -355,6 +379,7 @@
     const k = newCard({ name: d.card.name, rules, seed: d.card.seed });
     describe(k, w);
     await Store.save(k, w.serialize());
+    w.dispose();
     NN.setSeed(stream);
     Agent._next = nextId;
     return k;
@@ -551,14 +576,19 @@
     if (k.account) k.pending = true;
   }
 
-  async function save() {
+  // later: let another thread store it, so the picture doesn't stutter. It can take
+  // a moment longer, so not when the page may be about to close.
+  async function save(later) {
     if (!world) return true;
     lastSave = performance.now();
     dirty = false;
     describe(card, world);
-    const mine = card;
+    const mine = card, kept = Object.assign({}, card);
     try {
-      await Store.save(Object.assign({}, card), world.serialize());
+      if (later) {
+        const room = World.shelf(), body = world.serialize(room);
+        await (storing = Helpers.run('store', { card: kept, body }, room.blocks));
+      } else await Store.save(kept, world.serialize());
       if (card === mine) el('saveState').textContent = 'Saved at ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
       return true;
     } catch (e) {
@@ -568,8 +598,8 @@
     }
   }
   // Save here, then send to the account if there is one.
-  async function saveAndSend() {
-    const ok = await save();
+  async function saveAndSend(later) {
+    const ok = await save(later);
     const mine = card;
     if (!ok || !mine || !mine.account || !Cloud.user) return;
     lastPush = performance.now();
@@ -578,19 +608,28 @@
     try { const note = await Sync.push(mine.id); if (note) text = note; } catch (e) { text = e.message; }
     if (card === mine) el('saveState').textContent = text;
   }
-  el('saveBtn').onclick = saveAndSend;
+  el('saveBtn').onclick = () => saveAndSend();
   document.addEventListener('visibilitychange', () => { if (document.hidden && dirty) saveAndSend(); });
   window.addEventListener('pagehide', () => { if (dirty) save(); });
 
   // ===== world screen =======================================================
 
+  // Close the open world, giving back its brains' memory.
+  function leave() {
+    if (world) world.dispose();
+    world = card = null;
+  }
+
   function enter(w, k) {
+    if (world !== w) leave();
     world = w;
     card = k;
     lastSave = lastPush = performance.now();
     dirty = false;
     state.running = true;
     state.watch = 'predator';
+    owed = 0;
+    chartDrawn = '';
     notice('');
     el('worldsView').hidden = true;
     el('worldView').hidden = false;
@@ -684,18 +723,21 @@
         d.append(document.createElement('dt'), document.createElement('dd'));
         node.append(d);
       }
-      d.children[0].textContent = k;
-      d.children[1].textContent = v;
+      setText(d.children[0], k);
+      setText(d.children[1], v);
     });
   }
 
+  let chartDrawn = ''; // what the chart shows now
   function drawPanels() {
     const h = world.history, last = h[h.length - 1];
     const c = world.cfg;
-    el('clock').textContent = 'Step ' + num(world.steps) +
+    setText(el('clock'), 'Step ' + num(world.steps) +
       (c.dayNight ? (world.darkness() > 0 ? ', night ' : ', day ') + num(Math.floor(world.steps / c.dayLength) + 1) : '') +
-      (c.seasons ? ', ' + ['spring', 'summer', 'autumn', 'winter'][Math.floor(((world.steps / c.yearLength + 0.125) % 1) * 4)] : '');
-    el('counts').textContent = `${num(world.countAlive('predator'))} predators, ${num(world.countAlive('prey'))} prey, ${num(world.countFood())} plants`;
+      (c.seasons ? ', ' + ['spring', 'summer', 'autumn', 'winter'][Math.floor(((world.steps / c.yearLength + 0.125) % 1) * 4)] : ''));
+    setText(el('counts'), `${num(world.countAlive('predator'))} predators, ${num(world.countAlive('prey'))} prey, ${num(world.countFood())} plants`);
+    setText(el('mapNote'), [['predator', 'The predators have died out'], ['prey', 'The prey have died out']]
+      .filter(([type]) => world.extinct[type] != null).map(([, words]) => words).join('\n'));
     if (el('panel-watch').hidden) return;
     facts(el('worldFacts'), [
       ['Births', num(world.births)], ['Deaths', num(world.deaths)],
@@ -703,7 +745,7 @@
       ['Extinctions', num(world.extinctions.predator + world.extinctions.prey)],
     ]);
     const a = world.selected && world.selected.alive ? world.selected : null;
-    el('selTitle').textContent = a ? `${a.type === 'predator' ? 'Fox' : 'Hare'} ${a.id}${world.cfg.sexes ? (a.sex === 'f' ? ', female' : ', male') : ''}` : 'Nobody to follow';
+    setText(el('selTitle'), a ? `${a.type === 'predator' ? 'Fox' : 'Hare'} ${a.id}${world.cfg.sexes ? (a.sex === 'f' ? ', female' : ', male') : ''}` : 'Nobody to follow');
     facts(el('selFacts'), a ? [
       ['Age', num(a.age)], ['Energy', a.energy.toFixed(2)],
       ['Generation', num(a.generation)], ['Young', num(a.offspring)],
@@ -715,31 +757,59 @@
       ['Learned change', a.brain.plasticity.toFixed(1)],
     ] : []);
     let f = fit(el('net'));
-    Viz.drawNet(f.c, a, f.w, f.h);
+    if (f.w) Viz.drawNet(f.c, a, f.w, f.h, f.dpr);
+    // The chart only gains a point every so many steps.
     f = fit(el('chart'));
-    Viz.drawChart(f.c, world, f.w, f.h, state.chart);
+    const shows = [h.length, last && last.t, state.chart, f.w, f.h, f.dpr].join();
+    if (f.w && shows !== chartDrawn) {
+      Viz.drawChart(f.c, world, f.w, f.h, state.chart);
+      chartDrawn = shows;
+    }
   }
 
-  let tick = 0;
-  function frame() {
+  // The world steps by the clock, not by the frame, so it runs at the same speed
+  // on a 60 Hz screen as on a 144 Hz one. If the computer can't keep up, the world
+  // slows down rather than the page: each frame has only so long to simulate.
+  let owed = 0, spent = 0, lastFrame = 0, lastPanels = 0, panelGap = PANEL_GAP;
+  function frame(t) {
     requestAnimationFrame(frame);
     if (!world || job) return;
-    const t0 = performance.now();
+    const gap = t - lastFrame;
+    if (gap < FRAME_GAP) return;
+    lastFrame = t;
+    const now = performance.now();
+    let moved = false;
     if (state.running && !el('simDialog').open) {
-      for (let i = 0; i < state.speed; i++) {
+      owed += (state.speed * STEPS_A_SECOND * Math.min(gap, 100)) / 1000;
+      // The faster it is asked to go, the more of each frame it gets. Where drawing
+      // is slow it gets as long as that takes, or the world would hardly move.
+      const budget = Math.max(Math.min(24, 9 + state.speed), Math.min(30, gap - spent));
+      while (owed >= 1) {
         world.step();
-        if (performance.now() - t0 > FRAME_BUDGET) break; // busy world: draw first
+        owed--;
+        moved = true;
+        if (performance.now() - now > budget) { owed = 0; break; }
       }
-      dirty = true;
     }
-    follow();
-    const f = fit(mapCanvas), scale = mapCanvas.width / world.w;
-    f.c.setTransform(scale, 0, 0, scale, 0, 0);
-    Viz.drawWorld(f.c, world, state);
-    if (tick++ % 3 === 0) drawPanels(); // 20 times a second is plenty to read
-    if (dirty && card.account && t0 - lastPush > CLOUD_MS) saveAndSend();
-    else if (dirty && t0 - lastSave > AUTOSAVE_MS) save();
+    spent = performance.now() - now;
+    if (moved) dirty = true;
+    if (moved || stale) { // otherwise nothing has changed since the last drawing
+      const touched = stale;
+      stale = false;
+      follow();
+      Viz.drawWorld(mapCanvas, world, state);
+      if (touched || now - lastPanels > panelGap) {
+        const t0 = performance.now();
+        lastPanels = now;
+        drawPanels();
+        panelGap = Math.max(PANEL_GAP, 12 * (performance.now() - t0)); // never much of its time
+      }
+    }
+    if (dirty && card.account && now - lastPush > CLOUD_MS) saveAndSend(true);
+    else if (dirty && now - lastSave > AUTOSAVE_MS) save(true);
   }
+  // Anything the person does may change what should be on screen.
+  for (const e of ['input', 'change', 'click', 'keydown']) document.addEventListener(e, () => { stale = true; }, true);
 
   // ===== quick simulate =====================================================
 
@@ -787,9 +857,10 @@
   // Yield to the browser between slices without timer throttling, so a run
   // keeps its pace even when the tab is in the background.
   const channel = new MessageChannel();
-  let wake = null;
-  channel.port1.onmessage = () => { const w = wake; wake = null; if (w) w(); };
-  const breathe = () => new Promise((r) => { wake = r; channel.port2.postMessage(0); });
+  const resting = [];
+  channel.port1.onmessage = () => { const r = resting.shift(); if (r) r(); };
+  const breathe = () => new Promise((r) => { resting.push(r); channel.port2.postMessage(0); });
+  const nap = (ms) => new Promise((r) => setTimeout(r, ms));
 
   function tally() {
     const w = world;
@@ -799,7 +870,7 @@
   async function start(kind, total) {
     const me = (job = { stop: false });
     const t0 = performance.now();
-    let done = 0, trainer = null, lastDraw = 0, failed = null;
+    let done = 0, trainer = null, lastDraw = 0, failed = null, rounds = 0, crew = [], playing = null;
     pane('simRun');
     el('runTitle').textContent = kind === 'ahead' ? `Simulating ${num(total)} steps` : `Playing ${num(total)} training games`;
     el('runBar').value = 0;
@@ -808,16 +879,41 @@
     if (kind === 'games') {
       trainer = new Trainer(world.cfg, world.champions());
       // Whole rounds only: a half-played round can't be judged.
-      total = Math.max(1, Math.ceil(total / trainer.o.games)) * trainer.o.games;
+      rounds = Math.max(1, Math.ceil(total / trainer.o.games));
+      total = rounds * trainer.o.games;
       el('runTitle').textContent = `Playing ${num(total)} training games`;
     } else world.hidden = true;
 
-    try {
-      while (done < total && !me.stop) {
-        const s0 = performance.now();
-        while (done < total && performance.now() - s0 < 30) {
-          if (trainer) trainer.playNext(); else world.step();
+    // Share a round's games out among the crew, then score them in order. The
+    // outcome doesn't depend on how many helpers there are.
+    const rules = Object.assign({}, card.rules);
+    const playRound = async () => {
+      const results = [];
+      let next = 0;
+      await Promise.all(crew.map(async (helper) => {
+        while (next < trainer.jobs.length && !me.stop) {
+          const i = next++;
+          results[i] = await helper.ask('game', { rules, job: trainer.jobs[i].job });
           done++;
+          await breathe();
+        }
+      }));
+      if (me.stop) return;
+      trainer.jobs.forEach((entry, i) => trainer.record(entry, results[i]));
+      trainer.breed();
+      playing = null;
+    };
+
+    try {
+      // One core stays free for the page.
+      if (trainer) crew = await Helpers.hire(Math.min(trainer.o.games, (navigator.hardwareConcurrency || 2) - 1));
+      while ((trainer ? trainer.round < rounds : done < total) && !me.stop) {
+        if (trainer) {
+          playing = playing || playRound();
+          await Promise.race([playing, nap(100)]);
+        } else {
+          const s0 = performance.now();
+          while (done < total && performance.now() - s0 < 30) { world.step(); done++; }
         }
         const now = performance.now();
         if (now - lastDraw > 120) {
@@ -825,16 +921,17 @@
           const rate = done / (now - t0);
           el('runBar').value = done / total;
           const left = Math.ceil((total - done) / rate / 1000);
-          el('runText').textContent = `${num(done)} of ${num(total)}, ${left < 90 ? plural(left, 'second') : plural(Math.round(left / 60), 'minute')} left.` +
+          el('runText').textContent = `${num(done)} of ${num(total)}${!done ? '' : left < 90 ? `, ${plural(left, 'second')} left` : `, ${plural(Math.round(left / 60), 'minute')} left`}.` +
             (trainer ? '' : ` ${num(world.countAlive('predator'))} predators and ${num(world.countAlive('prey'))} prey alive.`);
           const f = fit(el('runChart'));
           if (trainer) Viz.drawTraining(f.c, trainer.log, trainer.o.games, f.w, f.h);
           else Viz.drawChart(f.c, world, f.w, f.h, 'animals');
-          if (!trainer && now - lastSave > AUTOSAVE_MS) save();
+          if (!trainer && now - lastSave > AUTOSAVE_MS) save(true);
         }
         await breathe();
       }
     } catch (e) { failed = e; console.error(e); }
+    for (const helper of crew) helper.dismiss();
     world.hidden = false;
     if (trainer) NN.setSeed(stream); // training leaves this world untouched
     else { dirty = true; await save(); saveAndSend(); }
@@ -908,11 +1005,12 @@
       ]);
       el('doneNote').textContent = `Along the way: ${d('births')} births, ${d('kills')} catches, ${d('meals')} meals and ${plural(a.ext - before.ext, 'local extinction')}.`;
     }
+    stale = true;
+    chartDrawn = '';
     drawPanels();
     el('doneTitle').focus();
   }
 
-  window.addEventListener('resize', () => { if (!world) preview(); });
   // For checking things from the browser console.
   window.Sim = { get world() { return world; }, get card() { return card; } };
 
@@ -921,7 +1019,10 @@
   }
 
   Sync.hooks.open = () => (world ? card : null);
-  Sync.hooks.save = async () => { if (!(await save())) throw new Error('This browser refused to store the world.'); };
+  Sync.hooks.save = async () => {
+    await storing.catch(() => {}); // it was for the world's old place in the list
+    if (!(await save())) throw new Error('This browser refused to store the world.');
+  };
   Sync.hooks.renamed = syncName;
   // Signing in or out in another tab.
   window.addEventListener('storage', (e) => { if (e.key === 'pnp-account') { showAccount(); if (!world) showWorlds(); } });
